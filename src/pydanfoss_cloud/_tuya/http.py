@@ -175,8 +175,13 @@ def login(
     app_version: str = DEFAULT_APP_VERSION,
     lang: str = DEFAULT_LANG,
     timeout: float = 20.0,
+    device_label: str | None = None,
 ) -> dict:
     """Email/password LOGIN (flow confirmed by capture).
+
+    `device_label`: sent as the app's ``platform`` URL param (the phone model, which the cloud shows
+    in its "new device logged in" notice). Not part of the signature (``SIGN_WHITELIST``), so it
+    never changes what is signed. None = the param is left out (historic: "Unknown Device").
 
     Returns {sid, ecode, chKey, deviceId, uid}.
     `ch_key`, `sign_key`, `device_id` = installation material (captured once). Credentials are
@@ -200,6 +205,8 @@ def login(
             "requestId": str(uuid.uuid4()),
             "time": str(int(time.time())),
         }
+        if device_label:
+            params["platform"] = device_label
         request_id = params["requestId"]
         body = json.dumps(post, separators=(",", ":"), ensure_ascii=False)
         form = build_request_body(params, body, sign_key, "")  # pre-login: ecode=""

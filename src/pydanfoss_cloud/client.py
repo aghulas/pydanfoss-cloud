@@ -116,6 +116,9 @@ class CloudClient:
         sid: str | None = None,
         ecode: str | None = None,
         distinct_device_id: bool = False,
+        uid: str | None = None,
+        partner_identity: str | None = None,
+        device_label: str | None = None,
     ) -> None:
         self._username = username
         self._password = password
@@ -134,8 +137,12 @@ class CloudClient:
         self._device_list_homes: dict[str, int] = {}
         self._device_home: dict[str, str] = {}
         self._ecode = ecode
-        self._uid: str | None = None
-        self._partner_identity: str | None = None
+        # ``uid`` / ``partner_identity`` come from a login; a client rebuilt from a stored session
+        # (``session_store``) passes them back so the cloud-MQTT link needs no new login.
+        self._uid: str | None = uid
+        self._partner_identity: str | None = partner_identity
+        # Shown by the Danfoss app in its "new device logged in" notice (``login`` ``platform``).
+        self._device_label = device_label
         self._client: TuyaHttpClient | None = None
         self._lock = asyncio.Lock()
 
@@ -169,6 +176,7 @@ class CloudClient:
             self._device_id,
             self._ch_key,
             endpoint=self._endpoint,
+            device_label=self._device_label,
         )
 
     async def async_login(self) -> None:

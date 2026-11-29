@@ -72,6 +72,7 @@ from .sensor_rooms import (
     SensorRoomsGate,
     write_sensor_room,
 )
+from .session_store import load_session, save_session
 from .writes import encode_setpoint
 from .z2m_contract import clean_friendly_name, encode_z2m_descriptor, encode_z2m_state
 
@@ -132,6 +133,12 @@ class BridgeConfig:
     # first write.
     sensor_rooms_writes: bool = False
     sensor_rooms_trial_sensor: str | None = None
+    # Private state directory (next to ``device_id``). When set, the cloud session is kept in
+    # ``state_dir/session.json`` (0600) and reused after a restart, so a restart does not log in to
+    # the Danfoss account again (each full login makes the Danfoss app notify the owner's phone).
+    state_dir: Path | None = None
+    # Name the cloud shows in that notice ("A(n) <label> mobile phone has just logged in").
+    device_label: str = "danfoss2mqtt"
 
     @property
     def has_cloud_credentials(self) -> bool:
@@ -1232,6 +1239,11 @@ async def async_run_bridge(
     if client is None:
         if not config.has_cloud_credentials:
             raise ValueError("Danfoss Cloud credentials are required to start the live bridge")
+        stored = (
+            load_session(config.state_dir, config.username or "", config.device_id)
+            if config.state_dir is not None and config.device_id
+            else None
+        )
         client = CloudClient(
             username=config.username or "",
             password=config.password or "",
@@ -1240,7 +1252,14 @@ async def async_run_bridge(
             device_id=config.device_id or secrets.token_hex(22),
             ch_key=config.ch_key or "",
             region=config.region,
+            sid=stored.sid if stored else None,
+            ecode=stored.ecode if stored else None,
+            uid=stored.uid if stored else None,
+            partner_identity=stored.partner_identity if stored else None,
+            device_label=config.device_label or None,
         )
+        if stored is not None:
+            _LOGGER.info("danfoss2mqtt: reusing the stored cloud session (no new login)")
 
     loop = asyncio.get_running_loop()
     refresh_event = asyncio.Event()
@@ -1511,6 +1530,7 @@ async def async_run_bridge(
             _LOGGER.exception("danfoss2mqtt: cloud-MQTT link setup failed")
             cloud_link = None
 
+    saved: tuple[str | None, str | None] | None = None
     try:
         while not stop.is_set():
             try:
@@ -1540,6 +1560,9 @@ async def async_run_bridge(
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("danfoss2mqtt: poll cycle failed")
 
+            if own_client:
+                saved = _persist_session(config, client, saved)
+
             refresh_event.clear()
             stop_task = asyncio.create_task(stop.wait())
             refresh_task = asyncio.create_task(refresh_event.wait())
@@ -1561,6 +1584,31 @@ async def async_run_bridge(
             await client.async_close()
         if own_transport and isinstance(transport, PahoMqttTransport):
             transport.disconnect()
+
+
+def _persist_session(
+    config: BridgeConfig,
+    client: CloudClient,
+    saved: tuple[str | None, str | None] | None,
+) -> tuple[str | None, str | None] | None:
+    """Write the client's session to the state dir when it changed; return what is now saved.
+
+    A failed write is logged (never the content) and retried at the next cycle.
+    """
+    if config.state_dir is None or not (config.username and config.device_id):
+        return saved
+    session = client.session
+    current = (session.get("sid"), session.get("ecode"))
+    if current == saved or not all(current):
+        return saved
+    if save_session(
+        config.state_dir, config.username, config.device_id, session, client.mqtt_identity
+    ):
+        if saved is not None:
+            _LOGGER.info("danfoss2mqtt: cloud session changed, stored again")
+        return current
+    _LOGGER.warning("danfoss2mqtt: could not store the cloud session in %s", config.state_dir)
+    return saved
 
 
 def load_bridge_config(
@@ -1591,14 +1639,16 @@ def load_bridge_config(
     sign_key = _pick("sign_key", "sign_key", "DANFOSS_SIGN_KEY")
     ch_key = _pick("ch_key", "ch_key", "DANFOSS_CH_KEY")
     device_id = _pick("device_id", "device_id", "DANFOSS_DEVICE_ID")
-    if not device_id and username and password and sign_key and ch_key:
+    state_dir: Path | None = None
+    if username and password and sign_key and ch_key:
         if path:
             state_dir = Path(path).resolve().parent
         elif os.environ.get("DANFOSS_STATE_DIR"):
             state_dir = Path(os.environ["DANFOSS_STATE_DIR"])
         else:
             state_dir = Path.home() / ".danfoss2mqtt"
-        device_id = ensure_device_id(state_dir)
+        if not device_id:
+            device_id = ensure_device_id(state_dir)
 
     return BridgeConfig(
         mqtt_host=str(_pick("mqtt_host", "mqtt_host", "DANFOSS_MQTT_HOST", "localhost")),
@@ -1614,6 +1664,10 @@ def load_bridge_config(
         sign_key=sign_key,
         device_id=device_id,
         ch_key=ch_key,
+        state_dir=state_dir,
+        device_label=str(
+            _pick("device_label", "device_label", "DANFOSS_DEVICE_LABEL", "danfoss2mqtt")
+        ).strip(),
         poll_interval=int(
             _pick("poll_interval", "poll_interval", "DANFOSS_POLL_INTERVAL", DEFAULT_POLL_INTERVAL)
         ),
