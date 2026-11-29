@@ -22,8 +22,13 @@ designated sensor first (``trial_sensor``), then every sensor once that trial pa
     {"sensor_room": {"room_id": "<Tuya room id from bridge/sensor_rooms>"}}  # put in that room
     {"sensor_room": {"room_id": null}}  # take it out of its room
 
-Moving a sensor from one room to another takes two messages (out, then in), as in the app; a
-room that already holds another sensor is refused.
+Moving a sensor from one room to another is one message: the bridge takes it out of its room,
+reads the home's device -> room map back to see it out, then puts it in the asked room and reads
+that back too (two proven writes in a row, each confirmed before the next). The asked room is
+validated BEFORE the first write, so the second one is expected to succeed; if it does not, the
+sensor is left in no room (the heads then regulate on their own sensor, as before it was ever
+placed), never put back automatically, and the log says so. A room that already holds another
+sensor is refused.
 """
 
 from __future__ import annotations
@@ -53,6 +58,7 @@ SENSOR_CONFIRM_DELAY_S = 5.0
 
 ACTION_SAVE = "save"
 ACTION_DELETE = "delete"
+ACTION_MOVE = "move"
 
 
 @dataclass(frozen=True)
@@ -110,11 +116,11 @@ def check_sensor_room(
 
     ``device_rooms`` is the home's {devId: room_id} map (``async_device_rooms``, devices in no room
     left out), ``home_rooms`` its rooms (``async_list_rooms``), ``sensor_ids`` every room sensor of
-    the fleet. Returns ``(action, room_id)`` — ``("save", <asked room>)`` or ``("delete",
-    <current room>)`` — or ``None`` when the sensor is already as asked (nothing to send). Raises
-    ``CloudWriteError`` when the room is not one of the home's rooms, when the sensor already sits
-    in another room (take it out first, as in the app), or when the room already holds another
-    sensor (the heads would have two references).
+    the fleet. Returns ``(action, room_id)`` — ``("save", <asked room>)``, ``("delete", <current
+    room>)`` or ``("move", <asked room>)`` (the sensor sits in another room: out, then in) — or
+    ``None`` when the sensor is already as asked (nothing to send). Raises ``CloudWriteError`` when
+    the room is not one of the home's rooms, or when the room already holds another sensor (the
+    heads would have two references).
     """
     current = device_rooms.get(sensor_id)
     if request.room_id is None:
@@ -123,12 +129,10 @@ def check_sensor_room(
         raise CloudWriteError("room is not one of the sensor's home rooms")
     if current == request.room_id:
         return None
-    if current is not None:
-        raise CloudWriteError("the sensor is in another room: take it out of that room first")
     others = {s for s in sensor_ids if s != sensor_id}
     if any(device_rooms.get(s) == request.room_id for s in others):
         raise CloudWriteError("that room already holds another room sensor")
-    return (ACTION_SAVE, request.room_id)
+    return (ACTION_SAVE if current is None else ACTION_MOVE, request.room_id)
 
 
 def sensor_room_confirmed(
@@ -276,6 +280,10 @@ async def write_sensor_room(
         _LOGGER.info("danfoss2mqtt: sensor %s already as asked; nothing sent", dev.id)
         return home_id, device_rooms
     action, room_id = decision
+    if action == ACTION_MOVE:
+        return await _move_sensor_room(
+            client, dev.id, home_id, device_rooms[dev.id], room_id, request
+        )
     try:
         if action == ACTION_SAVE:
             await client.async_sensor_room_save(dev.id, room_id)
@@ -288,6 +296,36 @@ async def write_sensor_room(
             room_id,
             err,
         )
+    read = await _read_back(client, home_id, dev.id, request, device_rooms)
+    if read[0]:
+        _LOGGER.info(
+            "danfoss2mqtt: sensor %s %s room %s (confirmed by a read of the device rooms)",
+            dev.id,
+            "put in" if action == ACTION_SAVE else "taken out of",
+            room_id,
+        )
+    else:
+        _LOGGER.warning(
+            "danfoss2mqtt: sensor_room on sensor %s, room %s NOT confirmed: the device rooms still "
+            "show the previous state (published as read)",
+            dev.id,
+            room_id,
+        )
+    return home_id, read[1]
+
+
+async def _read_back(
+    client: CloudClient,
+    home_id: str,
+    sensor_id: str,
+    request: SensorRoomRequest,
+    last: Mapping[str, str] | None = None,
+) -> tuple[bool, dict[str, str]]:
+    """Re-read the home's device -> room map until the sensor shows ``request`` (a few tries).
+
+    Returns ``(confirmed, last map read)``; ``last`` is kept when no read succeeded.
+    """
+    device_rooms: dict[str, str] = dict(last or {})
     for attempt in range(SENSOR_CONFIRM_ATTEMPTS):
         if attempt:
             await asyncio.sleep(SENSOR_CONFIRM_DELAY_S)
@@ -295,18 +333,69 @@ async def write_sensor_room(
             device_rooms = await client.async_device_rooms(home_id)
         except CloudError:
             continue
-        if sensor_room_confirmed(request, dev.id, device_rooms):
-            _LOGGER.info(
-                "danfoss2mqtt: sensor %s %s room %s (confirmed by a read of the device rooms)",
-                dev.id,
-                "put in" if action == ACTION_SAVE else "taken out of",
-                room_id,
-            )
-            return home_id, device_rooms
-    _LOGGER.warning(
-        "danfoss2mqtt: sensor_room on sensor %s, room %s NOT confirmed: the device rooms still "
-        "show the previous state (published as read)",
-        dev.id,
-        room_id,
-    )
+        if sensor_room_confirmed(request, sensor_id, device_rooms):
+            return True, device_rooms
+    return False, device_rooms
+
+
+async def _move_sensor_room(
+    client: CloudClient,
+    sensor_id: str,
+    home_id: str,
+    current_room: str,
+    target_room: str,
+    request: SensorRoomRequest,
+) -> tuple[str, dict[str, str]]:
+    """Move a sensor to another room: take it out, read it out, put it in, read it in.
+
+    Each step is confirmed by a read of the device -> room map before the next. Nothing is rolled
+    back: after a failed put-in the sensor stays in no room (the log says so), the state the heads
+    regulate fine on (their own sensor).
+    """
+    try:
+        await client.async_sensor_room_delete(sensor_id, current_room)
+    except CloudError as err:
+        _LOGGER.warning(
+            "danfoss2mqtt: sensor_room move of sensor %s: take-out from room %s failed: %s",
+            sensor_id,
+            current_room,
+            err,
+        )
+    out_ok, device_rooms = await _read_back(client, home_id, sensor_id, SensorRoomRequest(None))
+    if not out_ok:
+        _LOGGER.warning(
+            "danfoss2mqtt: sensor_room move of sensor %s NOT done: the take-out from room %s is "
+            "NOT confirmed, the put-in in room %s was not sent (published as read)",
+            sensor_id,
+            current_room,
+            target_room,
+        )
+        return home_id, device_rooms
+    try:
+        await client.async_sensor_room_save(sensor_id, target_room)
+    except CloudError as err:
+        _LOGGER.warning(
+            "danfoss2mqtt: sensor_room move of sensor %s: put-in in room %s failed: %s",
+            sensor_id,
+            target_room,
+            err,
+        )
+    in_ok, device_rooms = await _read_back(client, home_id, sensor_id, request, device_rooms)
+    if in_ok:
+        _LOGGER.info(
+            "danfoss2mqtt: sensor %s moved from room %s to room %s (each step confirmed by a "
+            "read of the device rooms)",
+            sensor_id,
+            current_room,
+            target_room,
+        )
+    else:
+        _LOGGER.warning(
+            "danfoss2mqtt: sensor_room move of sensor %s: taken out of room %s but the put-in in "
+            "room %s is NOT confirmed: the sensor is in NO room until it is put in one "
+            "(published as read)",
+            sensor_id,
+            current_room,
+            target_room,
+        )
     return home_id, device_rooms
