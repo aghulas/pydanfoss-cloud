@@ -109,8 +109,10 @@ def test_check_sensor_room_against_the_fresh_reads() -> None:
         check_sensor_room(put, "sensor_1", {"sensor_2": "71"}, ROOMS, sensors)
     with pytest.raises(CloudWriteError, match="not one of"):
         check_sensor_room(SensorRoomRequest("99"), "sensor_1", {}, ROOMS, sensors)
-    with pytest.raises(CloudWriteError, match="take it out"):
-        check_sensor_room(put, "sensor_1", {"sensor_1": "72"}, ROOMS, sensors)
+    # In another room: a move (out, then in); the target room is checked like any other.
+    assert check_sensor_room(put, "sensor_1", {"sensor_1": "72"}, ROOMS, sensors) == ("move", "71")
+    with pytest.raises(CloudWriteError, match="another room sensor"):
+        check_sensor_room(put, "sensor_1", {"sensor_1": "72", "sensor_2": "71"}, ROOMS, sensors)
 
 
 def test_sensor_room_confirmed() -> None:
@@ -251,8 +253,8 @@ async def test_refused_before_any_request(
     ("current", "raw"),
     [
         ({}, {"room_id": "99"}),  # not a room of the home
-        ({"sensor_1": "72"}, {"room_id": "71"}),  # in another room
         ({"sensor_2": "71"}, {"room_id": "71"}),  # room holds another sensor
+        ({"sensor_1": "72", "sensor_2": "71"}, {"room_id": "71"}),  # move into an occupied room
         ({"sensor_1": "71"}, {"room_id": "71"}),  # already there
         ({}, {"room_id": None}),  # already out
     ],
@@ -262,6 +264,47 @@ async def test_nothing_sent_after_the_fresh_read(current: dict[str, str], raw: A
     assert await _write(client, raw) == (HOME, current)  # read: republished with the truth
     client.async_sensor_room_save.assert_not_awaited()
     client.async_sensor_room_delete.assert_not_awaited()
+
+
+async def test_move_takes_out_confirms_then_puts_in_and_confirms() -> None:
+    client = _client(device_reads=[{"sensor_1": "72"}, {}, {"sensor_1": "71"}])
+    assert await _write(client, {"room_id": "71"}) == (HOME, {"sensor_1": "71"})
+    client.async_sensor_room_delete.assert_awaited_once_with("sensor_1", "72")
+    client.async_sensor_room_save.assert_awaited_once_with("sensor_1", "71")
+    assert client.async_device_rooms.await_count == 3  # fresh read, out read-back, in read-back
+
+
+async def test_move_stops_when_the_take_out_is_not_confirmed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    still = {"sensor_1": "72"}
+    client = _client(device_reads=[still] * (1 + sensor_rooms.SENSOR_CONFIRM_ATTEMPTS))
+    assert await _write(client, {"room_id": "71"}) == (HOME, still)  # read, never the asked state
+    client.async_sensor_room_delete.assert_awaited_once_with("sensor_1", "72")
+    client.async_sensor_room_save.assert_not_awaited()  # the put-in is never sent
+    assert "take-out from room 72 is NOT confirmed" in caplog.text
+
+
+async def test_move_failed_take_out_sends_no_put_in() -> None:
+    still = {"sensor_1": "72"}
+    client = _client(device_reads=[still] * (1 + sensor_rooms.SENSOR_CONFIRM_ATTEMPTS))
+    client.async_sensor_room_delete.side_effect = CloudError("refused")
+    assert await _write(client, {"room_id": "71"}) == (HOME, still)
+    client.async_sensor_room_save.assert_not_awaited()
+
+
+async def test_move_with_a_failed_put_in_leaves_the_sensor_in_no_room_and_says_so(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reads = [{"sensor_1": "72"}, {}] + [{}] * sensor_rooms.SENSOR_CONFIRM_ATTEMPTS
+    client = _client(device_reads=reads)
+    client.async_sensor_room_save.side_effect = CloudError("refused")
+    assert await _write(client, {"room_id": "71"}) == (HOME, {})
+    client.async_sensor_room_delete.assert_awaited_once_with("sensor_1", "72")
+    client.async_sensor_room_save.assert_awaited_once_with(
+        "sensor_1", "71"
+    )  # no rollback, no retry
+    assert "in NO room" in caplog.text
 
 
 async def test_unreadable_home_sends_nothing() -> None:
