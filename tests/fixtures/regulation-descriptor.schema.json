@@ -1,0 +1,497 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:schema:regulation-descriptor:1",
+  "title": "Regulation descriptor",
+  "description": "The document a bridge publishes retained on <base_topic>/bridge/descriptor to say what it can regulate, read and write. See docs/regulation-descriptor.md. The required fields are those of conformance level 1 that a schema can express; references and unique identifiers, and levels 2 and 3, are checked beside it. additionalProperties is left open on purpose while the format is proven on its first bridges.",
+
+  "type": "object",
+  "required": ["schema", "bridge", "languages", "devices", "regulations", "parameters"],
+  "properties": {
+    "schema": {
+      "description": "Version of the format (integer), distinct from bridge.version and bridge.content_version.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "bridge": {
+      "type": "object",
+      "required": ["name", "version", "access_levels"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "description": "Version of the bridge software.", "type": "string" },
+        "content_version": {
+          "description": "Version of the definitions the bridge runs with (e.g. \"1.3.1\"), when they have one of their own.",
+          "type": "string"
+        },
+        "commit": { "type": "string" },
+        "sidecar_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "access_levels": {
+          "description": "Whether write.mqtt_level is enforced by the bridge (a write at the wrong level is refused) or advisory (the bridge accepts it whoever sends it: the level only tells a client what to show).",
+          "type": "string",
+          "enum": ["enforced", "advisory"]
+        },
+        "write_limit": { "$ref": "#/$defs/writeLimit" },
+        "write_switches": {
+          "description": "Where the state of the moment is read: for each access level, the boolean values of the bridge's state that must all be true for a write of that level to be accepted now. The descriptor itself says what is writable in principle.",
+          "type": "object",
+          "propertyNames": { "enum": ["user", "installer"] },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/$defs/binding" }
+          }
+        }
+      }
+    },
+    "languages": {
+      "description": "Languages of the labels.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/lang" },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "devices": {
+      "description": "The devices covered. A device may have no regulation of its own and still carry parameters (a room that several valves share).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "$ref": "#/$defs/localized" },
+          "model": { "type": "string" },
+          "vendor": { "type": "string" },
+          "bus": { "description": "Where the device is on its bus, in a form proper to the protocol.", "type": ["string", "object"] }
+        }
+      }
+    },
+    "regulations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/regulation" }
+    },
+    "parameters": {
+      "description": "The parameters, by key. A key is opaque: an identifier unique in the document, chosen by the bridge, that a client never splits.",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/parameter" }
+    },
+    "programs": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/program" }
+    },
+    "faults": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/faultBlock" }
+    },
+    "fault_catalogues": {
+      "description": "Fault catalogues shared by several blocks of faults, by an opaque identifier (typically a model of device), named by faults[].catalogue_ref.",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/catalogue" }
+    },
+    "groups": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/group" }
+    },
+    "status": {
+      "description": "Dated state of the human review of labels and values.",
+      "type": "object"
+    }
+  },
+
+  "$defs": {
+    "lang": {
+      "description": "Short language code, e.g. \"en\", \"fr\".",
+      "type": "string",
+      "pattern": "^[a-z]{2,3}$"
+    },
+    "localized": {
+      "description": "A text per language: { \"<lang>\": \"<text>\" }, at least one language.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/lang" },
+      "additionalProperties": { "type": "string" }
+    },
+    "paramRef": {
+      "description": "A key of the section parameters.",
+      "type": "string"
+    },
+    "pointer": {
+      "description": "A JSON Pointer (RFC 6901) into the JSON payload of a topic: \"/RoomTemp\", \"/setpoints/comfort\". The empty string is the whole payload. A token may index an array only in a list whose order the bridge guarantees; otherwise the bridge publishes its objects by key.",
+      "type": "string",
+      "pattern": "^(/([^/~]|~[01])*)*$"
+    },
+    "binding": {
+      "description": "A value in the retained JSON payload of a topic.",
+      "type": "object",
+      "required": ["topic", "key"],
+      "properties": {
+        "topic": { "type": "string" },
+        "key": { "$ref": "#/$defs/pointer" }
+      }
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["live", "setting", "diagnostic", "counter", "state", "program_slot"]
+    },
+    "target": {
+      "description": "Opaque identifier of what the write changes (a register, a room): the least time between two writes is per target. When what it changes is a device of the document, its id. Absent: the parameter or the program is its own target.",
+      "type": "string"
+    },
+    "scope": {
+      "description": "regulation: the write changes this parameter or program only. siblings: it also reaches the regulations listed in `siblings`; for a parameter, their parameter of the same `name`, and the bound in force is the strictest among them.",
+      "type": "string",
+      "enum": ["regulation", "siblings"]
+    },
+    "siblings": {
+      "description": "Identifiers (id) of the regulations the write also reaches.",
+      "type": "array",
+      "items": { "type": "string" },
+      "uniqueItems": true
+    },
+    "switches": {
+      "description": "The state of the moment proper to this write: boolean values of the state that must all be true, beside those of bridge.write_switches for its level, for the write to be accepted now.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/binding" }
+    },
+    "writeState": {
+      "description": "Whether a setting or a program can be written, in principle, on this installation. open: the bridge accepts the write described by `write`. closed_here: the write is proven for this equipment, but this bridge refuses it, on this installation or on all of them. unproven: it could be written, no one proved it. read_only: read-only by nature. unknown: the bridge cannot tell unproven from read_only.",
+      "type": "string",
+      "enum": ["open", "closed_here", "unproven", "read_only", "unknown"]
+    },
+    "level": {
+      "description": "Who may write.",
+      "type": "string",
+      "enum": ["user", "installer"]
+    },
+    "writeLimit": {
+      "description": "The write limit the bridge applies, as it is in force (it may be an option of the bridge). It informs the client; the bridge enforces it.",
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "max_per_hour": { "description": "Most writes within any hour, all writes of the scope together.", "type": "integer", "minimum": 1 },
+        "min_interval_s": { "description": "Least time between two writes of the same write target (write.target), in seconds.", "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+
+    "regulation": {
+      "type": "object",
+      "required": ["id", "device", "kind", "label", "parameters"],
+      "properties": {
+        "id": { "type": "string" },
+        "device": { "description": "The one device the regulation belongs to. Its loop may name parameters of other devices.", "type": "string" },
+        "kind": {
+          "description": "Type of loop, closed list. The label of a type is the client's.",
+          "type": "string",
+          "enum": ["heating_circuit", "cascade", "room", "ventilation", "dhw", "other"]
+        },
+        "label": { "$ref": "#/$defs/localized" },
+        "loop": {
+          "description": "The parameters that draw and steer the loop. Each may be null.",
+          "type": "object",
+          "properties": {
+            "setpoint": { "description": "The setpoint in force: the one the loop follows now, to draw against the measured value.", "type": ["string", "null"] },
+            "setpoint_setting": { "description": "The setting one changes to move the setpoint. It may be the same parameter as setpoint.", "type": ["string", "null"] },
+            "measured": { "type": ["string", "null"] },
+            "actuator": { "type": ["string", "null"] }
+          }
+        },
+        "cadence_s": {
+          "description": "Reading period of the measured value of the loop, in seconds. See read.cadence_s.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "write_limit": { "$ref": "#/$defs/writeLimit" },
+        "watch": {
+          "description": "Other parameters to follow to judge the regulation, beside those of loop. They may belong to another device.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/paramRef" },
+          "uniqueItems": true
+        },
+        "parameters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/paramRef" }
+        },
+        "programs": {
+          "description": "Identifiers (id) of entries of the section programs.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "faults": {
+          "description": "Identifiers (id) of blocks of the section faults.",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+
+    "read": {
+      "description": "Where a value is read: `key` in the retained JSON payload of `topic`.",
+      "type": "object",
+      "required": ["topic"],
+      "properties": {
+        "topic": { "type": "string" },
+        "key": { "$ref": "#/$defs/pointer" },
+        "cadence_s": {
+          "description": "Reading period, in seconds: how often the bridge reads the value at its source. Not a period of publication.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_age_s": {
+          "description": "Freshness. Absent: the bridge reads the value at its source. A number: it reads through an intermediary that keeps values, and no value it takes is older than that many seconds. null: it reads through such an intermediary and cannot bound the age.",
+          "type": ["number", "null"],
+          "minimum": 0
+        }
+      }
+    },
+
+    "parameter": {
+      "type": "object",
+      "required": ["name", "device", "label", "kind", "read", "fields"],
+      "properties": {
+        "name": { "type": "string" },
+        "vendor_code": {
+          "description": "Code of the vendor's manual, or the vendor's variable name. null when unknown.",
+          "type": ["string", "null"]
+        },
+        "address": {
+          "description": "Bus addressing of this parameter, proper to the protocol (e.g. { table, register } for Modbus), when the bridge knows one per parameter. The address of the device is in devices[].bus.",
+          "type": ["string", "object"]
+        },
+        "device": { "type": "string" },
+        "regulation": {
+          "description": "The regulation the parameter belongs to; absent for a parameter of no regulation.",
+          "type": "string"
+        },
+        "group": { "type": "string" },
+        "label": { "$ref": "#/$defs/localized" },
+        "description": { "$ref": "#/$defs/localized" },
+        "kind": { "$ref": "#/$defs/kind" },
+        "read": {
+          "description": "`key` points at the value of the parameter: the value itself with one field, the object that holds its fields with several.",
+          "allOf": [{ "$ref": "#/$defs/read" }, { "required": ["key"] }]
+        },
+        "write_state": {
+          "description": "Required on a setting; absent on another kind, no write is offered.",
+          "$ref": "#/$defs/writeState"
+        },
+        "write": { "$ref": "#/$defs/write" },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/field" },
+          "if": { "minItems": 2 },
+          "then": { "items": { "required": ["key"] } }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "setting" } }, "required": ["kind"] },
+          "then": { "required": ["write_state"] }
+        },
+        {
+          "if": { "properties": { "write_state": { "const": "open" } }, "required": ["write_state"] },
+          "then": { "required": ["write"] }
+        },
+        {
+          "if": { "required": ["write"] },
+          "then": { "properties": { "write_state": { "enum": ["open", "closed_here"] } }, "required": ["write_state"] }
+        }
+      ]
+    },
+
+    "field": {
+      "description": "One value of a parameter, as the state publishes it: already scaled, null when there is none.",
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string" },
+        "key": {
+          "description": "Where the value of the field is, in the payload of read.topic. Required when the parameter has several fields; with one field it is read.key.",
+          "$ref": "#/$defs/pointer"
+        },
+        "label": { "description": "Label of the field, when the parameter has several fields.", "$ref": "#/$defs/localized" },
+        "kind": { "description": "Kind of the field, when it differs from that of its parameter.", "$ref": "#/$defs/kind" },
+        "vendor_code": {
+          "description": "Code of the vendor's manual for this field, when the fields of a parameter have a code each.",
+          "type": ["string", "null"]
+        },
+        "type": { "description": "Data type of the bridge (e.g. \"UIN\", \"SIN\", \"uint16\"); informative.", "type": "string" },
+        "unit": { "description": "Unit. The empty string says a number has no dimension (a count, a ratio).", "type": "string" },
+        "min": { "description": "Lower bound. For a setting the bridge accepts to write: the one it enforces.", "type": "number" },
+        "max": { "description": "Upper bound. For a setting the bridge accepts to write: the one it enforces.", "type": "number" },
+        "step": { "description": "Step of a setting; resolution of a value that is only read.", "type": "number" },
+        "factory_value": {
+          "description": "Factory value, documentary (not read from the bus). null when unknown.",
+          "type": ["number", "string", "boolean", "null"]
+        },
+        "factory_source": { "type": "string" },
+        "value_labels": {
+          "description": "Value list: { \"<value>\": { \"<lang>\": \"<label>\" } }. The keys are the values as the bridge publishes them in the state (a code or a name; \"true\" and \"false\" for a JSON boolean); a write takes the same values.",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/localized" }
+        }
+      }
+    },
+
+    "write": {
+      "description": "Where and how the parameter is written: publish to `topic` a JSON object with the value at `key`, and \"confirm\": true at its root when confirm_required. Whether the write is open is said by the parameter's write_state, not by the presence of this object: a parameter closed here keeps it when the bridge has a topic to give.",
+      "type": "object",
+      "required": ["topic", "key", "mqtt_level"],
+      "properties": {
+        "topic": { "type": "string" },
+        "key": { "description": "Where the value goes in the JSON object published to `topic`.", "$ref": "#/$defs/pointer" },
+        "mqtt_level": { "$ref": "#/$defs/level" },
+        "risk": {
+          "description": "What the write touches. Distinct from mqtt_level.",
+          "type": "string",
+          "enum": ["comfort", "regulation"]
+        },
+        "confirm_required": { "type": "boolean" },
+        "result_topic": {
+          "description": "Topic the bridge answers a write on (not retained), when it answers. The payload is the bridge's.",
+          "type": "string"
+        },
+        "target": { "$ref": "#/$defs/target" },
+        "scope": { "$ref": "#/$defs/scope" },
+        "siblings": { "$ref": "#/$defs/siblings" },
+        "switches": { "$ref": "#/$defs/switches" },
+        "proof": {
+          "description": "How the write was proven (e.g. \"change-observed\").",
+          "type": "string"
+        },
+        "evidence": {
+          "description": "Free: names of the records that prove the write.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "linked_bounds": {
+          "description": "Bounds held to other parameters: the value must stay at or above the value of `above`, at or below the value of `below`. The bound in force is the stricter of the fixed and the linked one.",
+          "type": "object",
+          "properties": {
+            "below": { "$ref": "#/$defs/paramRef" },
+            "above": { "$ref": "#/$defs/paramRef" }
+          }
+        }
+      },
+      "if": { "properties": { "scope": { "const": "siblings" } }, "required": ["scope"] },
+      "then": { "required": ["siblings"] }
+    },
+
+    "program": {
+      "type": "object",
+      "required": ["id", "label", "format", "read", "write_state"],
+      "properties": {
+        "id": { "type": "string" },
+        "regulation": { "type": "string" },
+        "label": { "$ref": "#/$defs/localized" },
+        "format": {
+          "description": "Shape of the payload read and written. weekly_intervals: an object `days`, keys \"1\" (Monday) to \"7\" (Sunday), each an ordered list of \"HH:MM-HH:MM\" ranges; a write may carry some days only. weekly_intervals_setpoints: the same `days`, and an object `setpoints` with the setpoint `inside` the ranges and the one `outside` them; `setpoints` may be left out of a write.",
+          "type": "string",
+          "enum": ["weekly_intervals", "weekly_intervals_setpoints"]
+        },
+        "write_state": { "$ref": "#/$defs/writeState" },
+        "shared_with": { "description": "id of the program of another device this one reads its store from; written there, and read_only here.", "type": ["string", "null"] },
+        "stored_only": { "description": "true: the device stores the program but the installation does not follow it.", "type": "boolean" },
+        "constraints": {
+          "type": "object",
+          "properties": {
+            "step_minutes": { "type": "integer", "minimum": 1 },
+            "max_intervals_per_day": { "type": "integer", "minimum": 1 },
+            "max_transitions_per_day": {
+              "description": "Most changes of setpoint in a day: one where a range starts and one where it ends, none where a range starts as another ends.",
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "read": {
+          "description": "The retained topic the program is published on, never a request and its answer. No `key`: the format says the shape of the payload.",
+          "$ref": "#/$defs/read"
+        },
+        "write": {
+          "description": "Where the program is written. Required when write_state is open; for closed_here, the binding the write would take, when the bridge has one.",
+          "type": "object",
+          "required": ["topic", "mqtt_level"],
+          "properties": {
+            "topic": { "type": "string" },
+            "mqtt_level": { "$ref": "#/$defs/level" },
+            "result_topic": { "type": "string" },
+            "target": { "$ref": "#/$defs/target" },
+            "scope": { "$ref": "#/$defs/scope" },
+            "siblings": { "$ref": "#/$defs/siblings" },
+            "switches": { "$ref": "#/$defs/switches" }
+          },
+          "if": { "properties": { "scope": { "const": "siblings" } }, "required": ["scope"] },
+          "then": { "required": ["siblings"] }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "write_state": { "const": "open" } }, "required": ["write_state"] },
+          "then": { "required": ["write"] }
+        },
+        {
+          "if": { "required": ["write"] },
+          "then": { "properties": { "write_state": { "enum": ["open", "closed_here"] } } }
+        }
+      ]
+    },
+
+    "catalogue": {
+      "description": "The faults that can occur.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "label"],
+        "properties": {
+          "code": { "type": "string" },
+          "label": { "$ref": "#/$defs/localized" },
+          "severity": { "type": "string", "enum": ["fault", "warning", "info"] },
+          "action": { "$ref": "#/$defs/localized" }
+        }
+      }
+    },
+
+    "faultBlock": {
+      "description": "The faults of one device: its catalogue, and where the active faults, the history, or both are read.",
+      "type": "object",
+      "required": ["id", "device"],
+      "properties": {
+        "id": { "description": "Identifier of the block, named by regulations[].faults.", "type": "string" },
+        "device": { "type": "string" },
+        "catalogue": { "$ref": "#/$defs/catalogue" },
+        "catalogue_ref": { "description": "Identifier of a catalogue of the section fault_catalogues, shared by the devices of a model.", "type": "string" },
+        "active": {
+          "description": "Where the faults active now are read: the value at `key` is an array, empty when there is none, of codes or of objects with a `code`.",
+          "$ref": "#/$defs/binding"
+        },
+        "history": {
+          "description": "Topic of the history. Its payload has at least an array `history`, most recent first, whose entries have a `code`.",
+          "type": "object",
+          "required": ["topic"],
+          "properties": { "topic": { "type": "string" } }
+        }
+      },
+      "allOf": [
+        { "anyOf": [{ "required": ["active"] }, { "required": ["history"] }] },
+        { "oneOf": [{ "required": ["catalogue"] }, { "required": ["catalogue_ref"] }] }
+      ]
+    },
+
+    "group": {
+      "type": "object",
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "description": "Opaque identifier, named by parameters[].group.", "type": "string" },
+        "parent": { "description": "id of the group this one is nested in.", "type": "string" },
+        "family": { "type": "string" },
+        "device": { "type": "string" },
+        "label": { "$ref": "#/$defs/localized" },
+        "source": { "description": "Where the group comes from (e.g. the page of a manual).", "type": "string" },
+        "members": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/paramRef" }
+        }
+      }
+    }
+  }
+}
