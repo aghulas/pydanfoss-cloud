@@ -3,10 +3,16 @@ bridge regulates, reads and writes, built from the fleet it already polls.
 
 Published retained on ``<base_topic>/bridge/descriptor`` (``bridge_daemon`` does the publish and the
 republish-on-structure-change). The format is the one of ``weishaupt2mqtt``
-(``docs/regulation-descriptor.md`` / ``regulation-descriptor.schema.json`` at commit ``0cb5d45``);
-a frozen copy of the schema lives in ``tests/fixtures`` and the test suite validates the output
-against it. This module is **pure**: no cloud call, no MQTT, no write to a head. It only turns the
-already-decoded ``DanfossDevice`` fleet and its rooms into the descriptor dict.
+(``docs/regulation-descriptor.md`` / ``regulation-descriptor.schema.json`` at commit ``84c8fcb``,
+fourth round of decisions); a frozen copy of the schema lives in ``tests/fixtures`` and the test
+suite validates the output against it. This module is **pure**: no cloud call, no MQTT, no write to
+a head. It only turns the already-decoded ``DanfossDevice`` fleet and its rooms into the descriptor
+dict.
+
+Fourth-round forms carried here: ``loop.actuators`` is a list of ``{role, parameter, field?}`` (a
+head contributes one ``modulation`` on its valve opening); ``vendor_codes`` is a list of
+``{code, source?}`` on each parameter (``vendor_code`` and ``loop.actuator`` are now refused by the
+schema). A head's parameters are single-field, so its loop/watch points stay plain parameter keys.
 
 Scope — **steps 1 to 3 of the roll-out, conformance level 1**. The document describes the structure
 and the read/write bindings the running bridge has *today*; it never announces what the bridge does
@@ -67,6 +73,16 @@ def _room_device_id(group_id: str) -> str:
 def pointer(*tokens: str) -> str:
     """The JSON Pointer (RFC 6901) of a value under these keys: ``/danfoss/setpoints/comfort``."""
     return "".join("/" + t.replace("~", "~0").replace("/", "~1") for t in tokens)
+
+
+# A Danfoss setting has no manual code; its ``vendor_code`` is the vendor's variable name, the
+# official Tuya DP name of the point (``dp_schema_officiel.md``). ``vendor_codes`` is a list of
+# ``{code, source?}`` (tour 4), empty when none is known.
+VENDOR_CODE_SOURCE = "Danfoss Ally Tuya product schema (03wvrwpv)"
+
+
+def _vendor_codes(code: str | None) -> list[dict[str, str]]:
+    return [{"code": code, "source": VENDOR_CODE_SOURCE}] if code else []
 
 
 def bridge_version(override: str | None = None) -> str:
@@ -441,7 +457,7 @@ def _parameter(
     friendly = _friendly(fleet, dev)
     out: dict[str, Any] = {
         "name": spec.key,
-        "vendor_code": spec.vendor_code,
+        "vendor_codes": _vendor_codes(spec.vendor_code),
         "device": dev.id,
         "regulation": dev.id,
         "group": spec.group,
@@ -515,7 +531,7 @@ def _room_params(fleet: _Fleet, room: RoomState) -> dict[str, dict[str, Any]]:
     return {
         f"{rid}/temperature": {
             "name": "temperature",
-            "vendor_code": None,
+            "vendor_codes": [],
             **base,
             "label": {
                 "en": "Room temperature (mean of the heads)",
@@ -527,7 +543,7 @@ def _room_params(fleet: _Fleet, room: RoomState) -> dict[str, dict[str, Any]]:
         },
         f"{rid}/heating": {
             "name": "heating",
-            "vendor_code": None,
+            "vendor_codes": [],
             **base,
             "label": {"en": "Room heating", "fr": "Pièce en chauffe"},  # inv
             "kind": "state",
@@ -544,7 +560,7 @@ def _room_params(fleet: _Fleet, room: RoomState) -> dict[str, dict[str, Any]]:
         },
         f"{rid}/online": {
             "name": "online",
-            "vendor_code": None,
+            "vendor_codes": [],
             **base,
             "label": {"en": "Room online", "fr": "Pièce en ligne"},  # inv
             "kind": "diagnostic",
@@ -566,7 +582,7 @@ def _sensor_param(fleet: _Fleet, sensor: DanfossDevice) -> dict[str, Any]:
     friendly = _friendly(fleet, sensor)
     return {
         "name": "temperature",
-        "vendor_code": "temp_current",
+        "vendor_codes": _vendor_codes("temp_current"),
         "address": {"dp": 1},
         "device": sensor.id,
         "group": "state",
@@ -680,7 +696,10 @@ def build_descriptor(
                     "setpoint": f"{head.id}/occupied_heating_setpoint",
                     "setpoint_setting": f"{head.id}/occupied_heating_setpoint",
                     "measured": f"{head.id}/local_temperature",
-                    "actuator": f"{head.id}/pi_heating_demand",
+                    # tour 4: a list of role entries; a head modulates its valve opening.
+                    "actuators": [
+                        {"role": "modulation", "parameter": f"{head.id}/pi_heating_demand"}
+                    ],
                 },
                 "cadence_s": cadence_s,
                 "watch": watch,

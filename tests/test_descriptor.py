@@ -26,8 +26,8 @@ jsonschema = pytest.importorskip("jsonschema")
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SCHEMA_PATH = FIXTURES / "regulation-descriptor.schema.json"
-# Provenance: weishaupt2mqtt 0cb5d45, docs/regulation-descriptor.schema.json (see PROVENANCE.md).
-SCHEMA_SHA256 = "4ce9ffc6d3798b3118f4b8b6de71e7cdcb4747c357ef991f3b3a0f063f5c35f6"
+# Provenance: weishaupt2mqtt 84c8fcb (tour 4), regulation-descriptor.schema.json (PROVENANCE.md).
+SCHEMA_SHA256 = "85c5965d3786bf2cb3ffa4ae8fb301c27d19fae749ca6830645949ab4e610f26"
 
 BASE = "danfoss2mqtt"
 MISSING = object()
@@ -180,13 +180,20 @@ def test_references_resolve_and_ids_unique() -> None:
         assert len(ids) == len(set(ids)), ids
     devices, regs, params = set(device_ids), set(reg_ids), set(param_keys)
 
+    def point_param(ref: Any) -> str | None:
+        # A tour-4 point is a parameter key or {"parameter", "field"}.
+        return ref["parameter"] if isinstance(ref, dict) else ref
+
     for reg in doc["regulations"]:
         assert reg["device"] in devices
-        for role in ("setpoint", "setpoint_setting", "measured", "actuator"):
+        for role in ("setpoint", "setpoint_setting", "measured"):
             ref = reg["loop"].get(role)
-            assert ref is None or ref in params, (role, ref)
+            assert ref is None or point_param(ref) in params, (role, ref)
+        for act in reg["loop"]["actuators"]:
+            assert act["role"] in ("open", "close", "pump", "modulation")
+            assert act["parameter"] in params, act
         for ref in reg["watch"]:
-            assert ref in params, ref
+            assert point_param(ref) in params, ref
         for ref in reg["parameters"]:
             assert ref in params, ref
         for fid in reg["faults"]:
@@ -379,6 +386,23 @@ def test_faults_active_list_carries_catalogue_code() -> None:
     _, latest = _fleet()
     doc = _descriptor(latest)
     assert "E14" in {e["code"] for e in doc["fault_catalogues"]["014G2461"]}
+
+
+def test_tour4_forms_actuators_and_vendor_codes() -> None:
+    """Fourth round: loop.actuators (list of role entries), vendor_codes (list); the singular
+    loop.actuator / vendor_code are gone (the schema refuses them)."""
+    _, latest = _fleet()
+    doc = _descriptor(latest)
+    reg = next(r for r in doc["regulations"] if r["id"] == "dev_a")
+    assert reg["loop"]["actuators"] == [
+        {"role": "modulation", "parameter": "dev_a/pi_heating_demand"}
+    ]
+    assert "actuator" not in reg["loop"]
+    sp = doc["parameters"]["dev_a/occupied_heating_setpoint"]
+    assert sp["vendor_codes"] == [{"code": "OccupiedSetpoint", "source": desc.VENDOR_CODE_SOURCE}]
+    assert "vendor_code" not in sp
+    # No known code -> an empty list, never the old null.
+    assert doc["parameters"]["dev_a/mounted_mode_active"]["vendor_codes"] == []
 
 
 def _publish_one(head: Any) -> str:

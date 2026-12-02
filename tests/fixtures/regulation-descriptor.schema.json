@@ -113,6 +113,47 @@
       "description": "A key of the section parameters.",
       "type": "string"
     },
+    "point": {
+      "description": "One value of the document: a key of the section parameters, for a parameter of one field; or a parameter and the `name` of one of its fields, for one value of a parameter of several fields. Where a whole parameter may be meant (watch), a key alone names all its fields.",
+      "oneOf": [
+        { "$ref": "#/$defs/paramRef" },
+        {
+          "type": "object",
+          "required": ["parameter", "field"],
+          "properties": {
+            "parameter": { "$ref": "#/$defs/paramRef" },
+            "field": { "description": "`name` of an entry of `fields` of that parameter.", "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "actuator": {
+      "description": "One control element of a loop, with what it does there. `field` is given when the parameter has several fields.",
+      "type": "object",
+      "required": ["role", "parameter"],
+      "properties": {
+        "role": {
+          "description": "open: an output that drives the element open (a mixer opening). close: one that drives it closed. pump: a pump, on/off or its speed. modulation: a continuous control value (a burner load, a valve opening, a fan speed). Closed list.",
+          "type": "string",
+          "enum": ["open", "close", "pump", "modulation"]
+        },
+        "parameter": { "$ref": "#/$defs/paramRef" },
+        "field": { "description": "`name` of an entry of `fields` of that parameter.", "type": "string" }
+      }
+    },
+    "vendorCodes": {
+      "description": "The codes of the vendor's manuals for a value, or the vendor's variable name: one entry per document that names it. Absent or empty: none is known.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code"],
+        "properties": {
+          "code": { "type": "string" },
+          "source": { "description": "Where the code comes from: the manual, its page, a display.", "type": "string" }
+        }
+      }
+    },
     "pointer": {
       "description": "A JSON Pointer (RFC 6901) into the JSON payload of a topic: \"/RoomTemp\", \"/setpoints/comfort\". The empty string is the whole payload. A token may index an array only in a list whose order the bridge guarantees; otherwise the bridge publishes its objects by key.",
       "type": "string",
@@ -181,17 +222,22 @@
         "kind": {
           "description": "Type of loop, closed list. The label of a type is the client's.",
           "type": "string",
-          "enum": ["heating_circuit", "cascade", "room", "ventilation", "dhw", "other"]
+          "enum": ["heating_circuit", "cascade", "heat_generator", "room", "ventilation", "dhw", "other"]
         },
         "label": { "$ref": "#/$defs/localized" },
         "loop": {
-          "description": "The parameters that draw and steer the loop. Each may be null.",
+          "description": "The values that draw and steer the loop. A point is one value: a parameter of one field, or a field of a parameter. Each point may be null.",
           "type": "object",
           "properties": {
-            "setpoint": { "description": "The setpoint in force: the one the loop follows now, to draw against the measured value.", "type": ["string", "null"] },
-            "setpoint_setting": { "description": "The setting one changes to move the setpoint. It may be the same parameter as setpoint.", "type": ["string", "null"] },
-            "measured": { "type": ["string", "null"] },
-            "actuator": { "type": ["string", "null"] }
+            "setpoint": { "description": "The setpoint in force: the one the loop follows now, to draw against the measured value.", "oneOf": [{ "$ref": "#/$defs/point" }, { "type": "null" }] },
+            "setpoint_setting": { "description": "The setting one changes to move the setpoint, a parameter (never a field: a field of another kind is read-only). It may be the same parameter as setpoint.", "type": ["string", "null"] },
+            "measured": { "oneOf": [{ "$ref": "#/$defs/point" }, { "type": "null" }] },
+            "actuators": {
+              "description": "The control elements of the loop, each with its role: a pump and the two outputs of a mixer, a burner load. One element is a list of one; an empty list says the bridge reads none.",
+              "type": "array",
+              "items": { "$ref": "#/$defs/actuator" }
+            },
+            "actuator": { "description": "Replaced by `actuators`, a list of elements with a role.", "not": {} }
           }
         },
         "cadence_s": {
@@ -201,9 +247,9 @@
         },
         "write_limit": { "$ref": "#/$defs/writeLimit" },
         "watch": {
-          "description": "Other parameters to follow to judge the regulation, beside those of loop. They may belong to another device.",
+          "description": "Other values to follow to judge the regulation, beside those of loop: a parameter (all its fields) or one field of a parameter. They may belong to another device.",
           "type": "array",
-          "items": { "$ref": "#/$defs/paramRef" },
+          "items": { "$ref": "#/$defs/point" },
           "uniqueItems": true
         },
         "parameters": {
@@ -248,9 +294,15 @@
       "required": ["name", "device", "label", "kind", "read", "fields"],
       "properties": {
         "name": { "type": "string" },
-        "vendor_code": {
-          "description": "Code of the vendor's manual, or the vendor's variable name. null when unknown.",
-          "type": ["string", "null"]
+        "vendor_codes": { "$ref": "#/$defs/vendorCodes" },
+        "vendor_code": { "description": "Replaced by `vendor_codes`, a list of codes with their source.", "not": {} },
+        "same_as": {
+          "description": "The parameter, or the field of one, that is the same value of the equipment under another name (one register reached through two devices or circuits). The link holds both ways, whether or not the other names it back.",
+          "$ref": "#/$defs/point"
+        },
+        "shared_with": {
+          "description": "The parameter, or the field of one, where this value is kept and changed: this device reads it from there. The parameter is then read_only here.",
+          "$ref": "#/$defs/point"
         },
         "address": {
           "description": "Bus addressing of this parameter, proper to the protocol (e.g. { table, register } for Modbus), when the bridge knows one per parameter. The address of the device is in devices[].bus.",
@@ -309,13 +361,25 @@
           "$ref": "#/$defs/pointer"
         },
         "label": { "description": "Label of the field, when the parameter has several fields.", "$ref": "#/$defs/localized" },
-        "kind": { "description": "Kind of the field, when it differs from that of its parameter.", "$ref": "#/$defs/kind" },
-        "vendor_code": {
-          "description": "Code of the vendor's manual for this field, when the fields of a parameter have a code each.",
-          "type": ["string", "null"]
+        "kind": { "description": "Kind of the field, when it differs from that of its parameter. A field of kind setting in a parameter of another kind is only read there; no write is offered on it.", "$ref": "#/$defs/kind" },
+        "vendor_codes": {
+          "description": "The codes of the vendor's manuals for this field, when the fields of a parameter have a code each.",
+          "$ref": "#/$defs/vendorCodes"
+        },
+        "vendor_code": { "description": "Replaced by `vendor_codes`, a list of codes with their source.", "not": {} },
+        "same_as": {
+          "description": "The parameter, or the field of one, that is the same value of the equipment as this field.",
+          "$ref": "#/$defs/point"
+        },
+        "shared_with": {
+          "description": "The parameter, or the field of one, where the value of this field is kept and changed.",
+          "$ref": "#/$defs/point"
         },
         "type": { "description": "Data type of the bridge (e.g. \"UIN\", \"SIN\", \"uint16\"); informative.", "type": "string" },
-        "unit": { "description": "Unit. The empty string says a number has no dimension (a count, a ratio).", "type": "string" },
+        "unit": {
+          "description": "Unit. Three cases: a unit (\"°C\"); the empty string, for a number without a dimension (a count, a ratio); null, for a number whose unit the bridge does not know. Absent: nothing is said.",
+          "type": ["string", "null"]
+        },
         "min": { "description": "Lower bound. For a setting the bridge accepts to write: the one it enforces.", "type": "number" },
         "max": { "description": "Upper bound. For a setting the bridge accepts to write: the one it enforces.", "type": "number" },
         "step": { "description": "Step of a setting; resolution of a value that is only read.", "type": "number" },
@@ -461,8 +525,14 @@
         "catalogue": { "$ref": "#/$defs/catalogue" },
         "catalogue_ref": { "description": "Identifier of a catalogue of the section fault_catalogues, shared by the devices of a model.", "type": "string" },
         "active": {
-          "description": "Where the faults active now are read: the value at `key` is an array, empty when there is none, of codes or of objects with a `code`.",
-          "$ref": "#/$defs/binding"
+          "description": "Where the faults active now are read. Without `no_fault_value`, the value at `key` is an array, empty when there is none, of codes or of objects with a `code`. With it, the value is one code, and equals `no_fault_value` when no fault is active.",
+          "allOf": [{ "$ref": "#/$defs/binding" }],
+          "properties": {
+            "no_fault_value": {
+              "description": "The value that says no fault is active, for an equipment that gives the pending fault as one value and not as a list.",
+              "type": ["number", "string", "boolean", "null"]
+            }
+          }
         },
         "history": {
           "description": "Topic of the history. Its payload has at least an array `history`, most recent first, whose entries have a `code`.",
