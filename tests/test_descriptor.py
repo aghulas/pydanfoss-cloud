@@ -244,6 +244,7 @@ def test_every_read_pointer_resolves_in_published_state() -> None:
 def test_rooms_by_id_published_and_keyed() -> None:
     _, latest = _fleet()
     rbi = json.loads(latest[f"{BASE}/{desc.ROOMS_BY_ID_TOPIC}"])
+    assert desc.ROOM_ID_PREFIX == "room-"  # decision D5 (2026-12-02): the prefix is kept
     assert set(rbi) == {"room-7001"}
     assert rbi["room-7001"]["temperature"] is not None
 
@@ -312,6 +313,46 @@ def test_setpoint_open_and_scoped_to_room() -> None:
     assert w["scope"] == "siblings" and w["siblings"] == ["dev_b"]
     assert "linked_bounds" not in w  # level 1: the bridge does not hold the head's own bounds yet
     assert "switches" not in w  # level 1: the per-head "writable now" boolean is step 5
+
+
+def test_access_level_rule() -> None:
+    """Decision D4 (2026-12-02): the setpoint and the program of a head are for the user, every
+    other write is for the installer — a write kind nobody listed is installer-level."""
+    assert set(desc.USER_LEVEL_WRITES) == {"setpoint", "program"}
+    assert desc.access_level("setpoint") == "user"
+    assert desc.access_level("program") == "user"
+    for other in ("setting", "setting_min", "none_closed", "", "added-later"):
+        assert desc.access_level(other) == "installer", other
+    # Every write route of the per-model table is one the rule was written for.
+    assert {s.writable for s in desc.HEAD_PARAMS} == {
+        "",
+        "setpoint",
+        "setting",
+        "setting_min",
+        "none_closed",
+    }
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_announced_write_levels(grouped: bool) -> None:
+    """In the published document: ``user`` on the active setpoint alone, ``installer`` on every
+    other announced write (gate open, so every binding the bridge has is there)."""
+    _, latest = _fleet(gate=HeadSettingsGate(enabled=True), grouped=grouped)
+    doc = _descriptor(latest)
+    levels = {k: p["write"]["mqtt_level"] for k, p in doc["parameters"].items() if "write" in p}
+    leaves = {k.split("/", 1)[1] for k in levels}
+    expected = {
+        "occupied_heating_setpoint",
+        "max_heat_setpoint_limit",
+        "keypad_lockout",
+        "window_open_feature",
+    }
+    if not grouped:
+        expected.add("min_heat_setpoint_limit")  # no group route: a binding on an isolated head
+    assert leaves == expected
+    for key, level in levels.items():
+        leaf = key.split("/", 1)[1]
+        assert level == ("user" if leaf == "occupied_heating_setpoint" else "installer"), key
 
 
 def test_level1_restraint_no_limit_no_programs() -> None:

@@ -21,6 +21,25 @@ pip install "pydanfoss-cloud[local]"      # + tinytuya (local Zigbee tunnel via 
 danfoss2mqtt --mqtt-host localhost --base-topic danfoss2mqtt --dry-run
 ```
 
+## Regulation descriptor (`bridge/descriptor`)
+
+`danfoss2mqtt` publishes, retained, a machine-readable document saying what it regulates, reads and
+writes: `<base_topic>/bridge/descriptor`, with `bridge/info` and `bridge/rooms_by_id` beside it
+(`src/pydanfoss_cloud/descriptor.py`; the format is the one of `weishaupt2mqtt`,
+`docs/regulation-descriptor.md`). It is conformance level 1 and announces only what the bridge does
+today: no write limit, no linked bounds, no per-head switch, no program.
+
+- **Access levels** (`write.mqtt_level`, decided on 2026-12-02): the **setpoint** and the
+  **schedule** of a head are for the `user`; **every other setting** is for the `installer`. The
+  rule is `descriptor.USER_LEVEL_WRITES` / `descriptor.access_level`. The schedule is not described
+  yet, so no program is announced; it will carry `user` the day it is. Levels are advisory
+  (`bridge.access_levels`): the bridge does not enforce them.
+- **Room keys** (decided on 2026-12-02): a room's device id and its key in `bridge/rooms_by_id` are
+  `room-<group_id>`, so that no JSON Pointer token reads like an array index. `bridge/rooms` (the
+  array) is unchanged.
+- **Still to confirm**: the channel itself — a retained `bridge/descriptor` rather than
+  Zigbee2MQTT-style `exposes` in `bridge/devices`.
+
 ## Room coordinator (`danfoss-room-coordinator`)
 
 A standalone, read-only aggregator for heads on a Zigbee2MQTT coordinator with no Danfoss gateway
