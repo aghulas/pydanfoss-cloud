@@ -31,10 +31,13 @@ state, so the retained document does not flap when the link drops.
 
 Where a label, a value label, a severity or a group title has **no source in the bridge or in the
 Home Assistant integration** it is marked ``# invented`` below: those texts were agreed in the
-état-des-lieux sketch (§6) and wait for a human review (``status`` is left out, level 3). The
-``mqtt_level`` split (``user`` for the setpoint, ``installer`` for the other settings) is **to be
-confirmed by Remi** (état des lieux, table B #15); it is applied here as the état-des-lieux
-recommendation.
+état-des-lieux sketch (§6) and wait for a human review (``status`` is left out, level 3).
+
+Access levels (``mqtt_level``) — **decided by Remi on 2026-12-02** (fifth round, D4; état des lieux,
+table B #15): the setpoint and the schedule of a head are for the ``user``, every other setting is
+for the ``installer``. The rule lives in one place, ``USER_LEVEL_WRITES`` / ``access_level``. The
+schedule is not described yet (step 6), so nothing of it is announced; the rule is there for the day
+it is.
 """
 
 from __future__ import annotations
@@ -51,6 +54,9 @@ from .z2m_contract import clean_friendly_name
 
 SCHEMA = 1
 BRIDGE_NAME = "danfoss2mqtt"
+# The channel — a retained ``bridge/descriptor`` rather than an addition to the Zigbee2MQTT-style
+# ``exposes`` (état des lieux §5, table B #14) — is TO CONFIRM with Remi: not asked in the fifth
+# round of decisions (2026-12-02).
 DESCRIPTOR_TOPIC = "bridge/descriptor"
 INFO_TOPIC = "bridge/info"
 ROOMS_BY_ID_TOPIC = "bridge/rooms_by_id"
@@ -60,10 +66,25 @@ HEAD_MODEL = "014G2461"
 SENSOR_MODEL = "014G2480"
 
 # A room's device id and its key in ``bridge/rooms_by_id`` carry a ``room-`` prefix. The raw group
-# id is a number; a bare numeric key reads like an array index to a controller (état des lieux R3,
-# undecided by Remi). Prefixing removes the ambiguity, since no pointer then looks indexed. CHOICE
-# made here for steps 1-3, to confirm with Remi.
+# id is a number; a bare numeric key reads like an array index to a controller (état des lieux R3).
+# Prefixing removes the ambiguity, since no pointer then looks indexed. Decided by Remi on
+# 2026-12-02 (fifth round, D5): the ``room-`` prefix is kept.
 ROOM_ID_PREFIX = "room-"
+
+# Access level of a write (``write.mqtt_level``), by what is written. Decided by Remi on 2026-12-02
+# (fifth round, D4): the setpoint and the schedule of a head are for the user, everything else is
+# for the installer. ``setpoint`` is the ``ParamSpec.writable`` route of the active setpoint;
+# ``program`` is the schedule, which the bridge does not describe yet (step 6): the entry announces
+# nothing today, it fixes the level the program's write will carry the day it is described.
+LEVEL_USER = "user"
+LEVEL_INSTALLER = "installer"
+USER_LEVEL_WRITES: frozenset[str] = frozenset({"setpoint", "program"})
+
+
+def access_level(write_kind: str) -> str:
+    """The ``mqtt_level`` of a write: ``user`` for the setpoint and the program, ``installer`` for
+    every other write (so a setting added later is installer-level unless listed above)."""
+    return LEVEL_USER if write_kind in USER_LEVEL_WRITES else LEVEL_INSTALLER
 
 
 def _room_device_id(group_id: str) -> str:
@@ -101,7 +122,8 @@ def bridge_version(override: str | None = None) -> str:
 # JSON Pointer into the head's state payload; ``write_key`` the key of the ``/set`` command the
 # codec builds (``encode_z2m_set_command`` / ``head_settings.setting_dps``). ``writable`` says how
 # the write is routed and is turned into a ``write_state`` by ``_write_state`` given the head's
-# placement. ``label_src`` records where the label comes from, for the review (``inv`` = invented).
+# placement; it also gives the write's access level (``access_level``), never declared per entry.
+# ``label_src`` records where the label comes from, for the review (``inv`` = invented).
 
 
 @dataclass(frozen=True)
@@ -114,9 +136,8 @@ class ParamSpec:
     fields: list[dict[str, Any]]
     vendor_code: str | None = None
     dp: int | None = None
-    writable: str = ""  # "" | "setpoint" | "setting" | "setting_min"
+    writable: str = ""  # "" | "setpoint" | "setting" | "setting_min" | "none_closed"
     write_key: str | None = None
-    mqtt_level: str = "user"
     risk: str | None = None
     label_src: str = "inv"  # provenance tag: HA translation key, or "inv" (invented)
 
@@ -155,7 +176,6 @@ HEAD_PARAMS: tuple[ParamSpec, ...] = (
         dp=171,
         writable="setpoint",
         write_key="/occupied_heating_setpoint",
-        mqtt_level="user",
         risk="comfort",
     ),
     ParamSpec(
@@ -300,7 +320,6 @@ HEAD_PARAMS: tuple[ParamSpec, ...] = (
         dp=18,
         writable="setting",
         write_key="/max_heat_setpoint_limit",
-        mqtt_level="installer",
         risk="regulation",
         label_src="number.upper_bound",
     ),
@@ -315,7 +334,6 @@ HEAD_PARAMS: tuple[ParamSpec, ...] = (
         dp=27,
         writable="setting_min",  # no group route for DP 27 -> unproven when grouped
         write_key="/min_heat_setpoint_limit",
-        mqtt_level="installer",
         risk="regulation",
         label_src="number.lower_bound",
     ),
@@ -335,7 +353,6 @@ HEAD_PARAMS: tuple[ParamSpec, ...] = (
         dp=30,
         writable="setting",
         write_key="/keypad_lockout",
-        mqtt_level="installer",
         risk="comfort",
         label_src="switch.child_lock",
     ),
@@ -355,7 +372,6 @@ HEAD_PARAMS: tuple[ParamSpec, ...] = (
         dp=116,
         writable="setting",
         write_key="/window_open_feature",
-        mqtt_level="installer",
         risk="regulation",
         label_src="switch.window_detection",
     ),
@@ -474,7 +490,7 @@ def _parameter(
             write: dict[str, Any] = {
                 "topic": f"{fleet.base}/{friendly}/set",
                 "key": spec.write_key,
-                "mqtt_level": spec.mqtt_level,  # user (setpoint) / installer (other) — TO CONFIRM
+                "mqtt_level": access_level(spec.writable),
             }
             if spec.risk is not None:
                 write["risk"] = spec.risk
@@ -793,6 +809,8 @@ __all__ = [
     "INFO_TOPIC",
     "ROOMS_BY_ID_TOPIC",
     "SCHEMA",
+    "USER_LEVEL_WRITES",
+    "access_level",
     "build_descriptor",
     "build_info",
     "bridge_version",
