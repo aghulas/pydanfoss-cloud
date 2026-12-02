@@ -44,6 +44,14 @@ from .const import (
     WRITE_VERIFIED_PRODUCTS,
 )
 from .decode import DanfossDevice
+from .descriptor import (
+    DESCRIPTOR_TOPIC,
+    INFO_TOPIC,
+    ROOMS_BY_ID_TOPIC,
+    build_descriptor,
+    build_info,
+    rooms_by_id,
+)
 from .head_settings import (
     SETTING_KEYS,
     HeadSettingsGate,
@@ -339,6 +347,15 @@ class StandaloneDanfoss2MqttDaemon:
         # and its home's rooms are known.
         self.sensor_rooms_gate = SensorRoomsGate()
         self._sensor_rooms: dict[str, dict[str, Any]] = {}
+        # Descriptor (``bridge/descriptor``) and ``bridge/info``: the structure, republished only
+        # when it changes. ``poll_interval`` feeds ``read.cadence_s`` of the loop; the run loop sets
+        # it from the config. ``_last_rooms`` keeps the last good rooms so a failed group read does
+        # not drop every head to "isolated" in the retained document.
+        self.poll_interval: float = DEFAULT_POLL_INTERVAL
+        self._last_rooms: list[RoomState] = []
+        self._last_descriptor: dict[str, Any] | None = None
+        self._last_info: dict[str, Any] | None = None
+        self._descriptor_cleared = False
 
     @property
     def base_topic(self) -> str:
@@ -509,6 +526,14 @@ class StandaloneDanfoss2MqttDaemon:
                 json.dumps(rooms_payload),
                 retain=True,
             )
+            # Additive, beside the unchanged ``bridge/rooms`` array: the rooms by key, for the
+            # descriptor's read pointers (a numeric index into the array would read another room).
+            self._last_rooms = rooms
+            self._transport.publish(
+                f"{self._base}/{ROOMS_BY_ID_TOPIC}",
+                json.dumps(rooms_by_id(rooms)),
+                retain=True,
+            )
 
         if holidays is not None:
             self._transport.publish(
@@ -523,6 +548,40 @@ class StandaloneDanfoss2MqttDaemon:
         for dev in devices:
             if dev.is_head or dev.is_sensor or dev.is_relay:
                 self.publish_device(dev)
+
+        self._publish_structure(devices)
+
+    def _publish_structure(self, devices: list[DanfossDevice]) -> None:
+        """Publish ``bridge/info`` and ``bridge/descriptor`` (both retained), only when the
+        structure changed. The descriptor is built from the last known rooms, so a failed group read
+        this cycle does not flip every head to "isolated" in the retained document. On a build
+        failure the descriptor topic is cleared once (empty retained payload, per the format)."""
+        info = build_info(devices, self._last_rooms)
+        if info != self._last_info:
+            self._last_info = info
+            self._transport.publish(f"{self._base}/{INFO_TOPIC}", json.dumps(info), retain=True)
+        try:
+            doc = build_descriptor(
+                devices,
+                self._last_rooms,
+                base_topic=self._base,
+                friendly_of=self._friendly_of,
+                gate=self.head_settings_gate,
+                cadence_s=self.poll_interval,
+            )
+        except Exception:  # noqa: BLE001 - a descriptor hiccup must never break the poll loop
+            _LOGGER.exception("danfoss2mqtt: could not build the regulation descriptor")
+            if not self._descriptor_cleared:
+                self._transport.publish(f"{self._base}/{DESCRIPTOR_TOPIC}", "", retain=True)
+                self._last_descriptor = None
+                self._descriptor_cleared = True
+            return
+        self._descriptor_cleared = False
+        if doc != self._last_descriptor:
+            self._last_descriptor = doc
+            self._transport.publish(
+                f"{self._base}/{DESCRIPTOR_TOPIC}", json.dumps(doc), retain=True
+            )
 
     def publish_device(self, dev: DanfossDevice) -> None:
         """Publish availability and state for a single ``DanfossDevice``.
@@ -1470,6 +1529,7 @@ async def async_run_bridge(
         on_device_set=_on_device_set,
         on_bridge_request=_on_bridge_request,
     )
+    daemon.poll_interval = config.poll_interval  # read.cadence_s of the descriptor's loops
     daemon.start()
 
     daemon.head_settings_gate = HeadSettingsGate(

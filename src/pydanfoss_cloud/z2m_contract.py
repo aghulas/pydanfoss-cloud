@@ -201,7 +201,13 @@ def encode_z2m_state(
         ext["setpoints"] = dict(dev.setpoints)
     if dev.mode is not None:
         ext["mode"] = dev.mode
-    if dev.faults:
+    # Publish an explicit empty list when a fault DP was read and decoded to no active fault, so a
+    # consumer tells "no fault" from "unknown" (regulation-descriptor faults.active). Omit the key
+    # only when NEITHER fault DP (45 / 184) was present: ``_apply_dps`` leaves ``faults`` empty both
+    # for "DP read, no bit set" and for "DP absent", so guarding on the raw DPs is what tells them
+    # apart. A persistent consumer (ha-danfoss-ally keeps the device and overwrites ``faults`` only
+    # on a list) would otherwise keep a cleared fault stale.
+    if dev.faults or "45" in dev.dps or "184" in dev.dps:
         ext["faults"] = list(dev.faults)
     if ext:
         out["danfoss"] = ext
