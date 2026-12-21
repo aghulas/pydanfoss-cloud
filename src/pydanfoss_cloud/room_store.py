@@ -55,6 +55,9 @@ class CoordinatorRoom:
     - ``desired`` is the room's wanted state (setpoint, mode, room-wide settings). Empty in Stage 1
       until a write stage fills it; read only for the ``desired`` / ``drift`` view meanwhile.
     - ``schedule`` is the room's weekly schedule in the coordinator's own shape (filled by Stage 4).
+    - ``settings_pending`` marks room settings (site defaults merged at ``room/create``) stored in
+      ``desired`` but not yet sent to the heads: the coordinator sends them once, at the first tick
+      where the room is armed and every member is online.
     """
 
     room_id: str
@@ -65,9 +68,10 @@ class CoordinatorRoom:
     sensor: str | None = None
     desired: dict[str, Any] = field(default_factory=dict)
     schedule: dict[str, Any] | None = None
+    settings_pending: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "room_id": self.room_id,
             "name": self.name,
             "prefix": self.prefix,
@@ -77,6 +81,9 @@ class CoordinatorRoom:
             "desired": dict(self.desired),
             "schedule": self.schedule,
         }
+        if self.settings_pending:
+            out["settings_pending"] = True
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CoordinatorRoom:
@@ -99,6 +106,7 @@ class CoordinatorRoom:
             sensor=sensor,
             desired=desired,
             schedule=dict(schedule) if schedule is not None else None,
+            settings_pending=bool(raw.get("settings_pending", False)),
         )
 
 
@@ -254,6 +262,8 @@ class RoomStore:
         sensor: str | None = None,
         home_id: str | None = None,
         room_id: str | None = None,
+        desired: Mapping[str, Any] | None = None,
+        settings_pending: bool = False,
     ) -> CoordinatorRoom:
         name = (name or "").strip()
         prefix = (prefix or "").strip().rstrip("/")
@@ -273,6 +283,8 @@ class RoomStore:
             home_id=(home_id or None),
             members=member_tuple,
             sensor=(sensor or None),
+            desired=dict(desired or {}),
+            settings_pending=settings_pending,
         )
         self._rooms[rid] = room
         self.save()
@@ -320,6 +332,12 @@ class RoomStore:
             desired.pop(key, None)
         desired.update(changes)
         room = replace(room, desired=desired)
+        self._rooms[room_id] = room
+        self.save()
+        return room
+
+    def set_settings_pending(self, room_id: str, pending: bool) -> CoordinatorRoom:
+        room = replace(self.get(room_id), settings_pending=pending)
         self._rooms[room_id] = room
         self.save()
         return room
