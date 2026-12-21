@@ -38,7 +38,7 @@ known only after the interview [H]. So:
 | Which device is the relay | The **configured** `device`: its Zigbee2MQTT friendly name or IEEE address. Vendor, model and description are ignored (never guessed from `_TZ3000_*` strings). The friendly name must not contain `/`. |
 | Its state | `parse_relay_state`: the configured `state_key` (default `state`), `ON`/`OFF` in any case or a boolean; with `state` absent, **exactly one** `state_<ep>` key; then `relay_on`. `TOGGLE`, numbers, two endpoints, or nothing: **unknown**, never guessed. A message without a usable state learns nothing. |
 | Freshness of the relay | A generic on/off device reports on change only, so its last reported state **does not age**. It becomes unknown when Zigbee2MQTT's availability says `offline`, when Zigbee2MQTT itself goes `offline`, or after a broker reconnection (unless redelivered since). |
-| After a coordinator restart | Zigbee2MQTT does not retain device states by default, and a relay that does not change does not report: in shadow mode (no `/get`) its state would stay **unknown** until it changes. Hence the device option `retain: true` on the relay only (procedure step 2.7, **question 9**). An armed drive reads it itself (`/get` after its first command). |
+| After a coordinator restart | Zigbee2MQTT does not retain device states by default, and a relay that does not change does not report: in shadow mode (no `/get`) its state would stay **unknown** until it changes. Hence the device option `retain: true` on the relay only (procedure step 2.7, **answer 9**: yes). An armed drive reads it itself (`/get` after its first command). |
 | Its rooms | **Coordinator rooms** (`room_id` of the store), listed in `rooms`. Only rooms on the coordinator's source prefix count. A listed room missing from the store is unknown, never idle. |
 | A room's heads | The store's members, as Zigbee2MQTT lists them. A member Zigbee2MQTT does not list is an unknown head. A room with no member is idle. |
 | A head's vote | Same rule as the cloud shadow: `heat_required` only (`pi_heating_demand` and `running_state` do not vote); offline heads do not vote. Stale after `relay_z2m_input_stale_s` (**2 h**, design §4.3). This relies on Zigbee2MQTT's `cache_state` (on by default), which repeats `heat_required` in every state message of the head. |
@@ -50,28 +50,29 @@ one the drive stage follows.
 
 | Guard | Value (default) | Source |
 |---|---|---|
-| Wanted state | the `drive` rule: `min_rooms_calling` 1, `on_delay_s` 120, `off_delay_s` 900, `min_on_s` 600, `min_off_s` 300 | design §4.3 starting values; **question 2** |
+| Wanted state | the `drive` rule: `min_rooms_calling` 1, `on_delay_s` 120, `off_delay_s` 900, `min_on_s` 600, `min_off_s` 300 | design §4.3 starting values, kept (**answer 2**; to adjust after observation) |
 | Fail-safe | demand unknown for `fail_delay_s` **1800** → target `fail_state` **ON**; before that, the last commanded state is **held** (unknown is never "no demand") | design §4.3 step 3, §5.2, §5.4 alarm 7 |
 | Minimal delay between two switches | `min_switch_interval_s` **300** | task; design §4.3 |
 | Cap | `max_switches_per_hour` **4**; above it the relay stays in its state, alarm `rate_limited` | design §4.3, §5.4 alarm 5 |
-| Direction | Both guards above hold back only a switch **away from** `fail_state` (ON → OFF). A switch towards ON is never delayed. Since every cycle needs one ON → OFF, the cap still bounds the cycles. Before the first command after a start, the relay's reported state is the reference and the start counts as the last switch: a coordinator restart never lets an OFF through sooner than the minimal delay. | **question 1** |
+| Direction | Both guards above hold back only a switch **away from** `fail_state` (ON → OFF). A switch towards ON is never delayed. Since every cycle needs one ON → OFF, the cap still bounds the cycles. Before the first command after a start, the relay's reported state is the reference and the start counts as the last switch: a coordinator restart never lets an OFF through sooner than the minimal delay. | **answer 1** (yes) |
 | Read-back | after every command, `/get` of the state; the relay must report the commanded state in a message received **after** the command, within `confirm_timeout_s` **60**, else re-sent `retries` **1** time, then alarm `not_following` (≈ 2 min) | design §4.4, §5.4 alarm 2 |
 | Keep-alive | the commanded state is re-sent every `keepalive_s` **900**, at the first evaluation, after a broker reconnection, and when Zigbee2MQTT comes back `online` | design §5.3 |
-| Two writers | a reported change nobody commanded → alarm `external_change` (cleared by the next confirmed command, or after 1 h); the keep-alive restores the commanded state | design §5.4 alarm 8; **question 4** |
+| Two writers | a reported change nobody commanded → alarm `external_change` (cleared by the next confirmed command, or after 1 h); the keep-alive restores the commanded state | design §5.4 alarm 8; **answer 4** (kept: restored within 15 min) |
 
 Alarms in `drive.alarms`: `relay_unavailable` (not listed by Zigbee2MQTT, or `offline`, for
 10 min), `relay_state_unknown` (listed and online, but no state known for 10 min: see `retain`),
 `not_following`, `off_with_demand` (reported OFF while the baseline calls, 30 min),
 `on_without_demand` (reported ON while no room calls, 2 h), `rate_limited`, `decision_unknown`
 (fail state applied), `external_change`, `source_offline` (Zigbee2MQTT `offline`), `cannot_send`
-(armed, but broker, Zigbee2MQTT or relay unreachable). The Companion does not read them yet
-(follow-up, design §5.4).
+(armed, but broker, Zigbee2MQTT or relay unreachable). The Companion does not read them yet:
+relay entities in the `ha-danfoss-ally` Companion that read `bridge/relays` are a **precondition of
+any real arming** (answer 7, procedure step 5; separate change).
 
 ### What software cannot do
 
 - **Broker lost.** Without Mosquitto the coordinator can command nothing, and Zigbee2MQTT nothing
-  either. The relay keeps its last state (accepted by the owner without confirmation, design §8
-  answer 4; to measure). On reconnection the coordinator treats every input older than its last
+  either. The relay keeps its last state (accepted by the owner, design §8 answer 4, confirmed on
+  21/12/2026, answer 8 below; to measure). On reconnection the coordinator treats every input older than its last
   tick as unknown until reported again (a retained message redelivered meanwhile is kept), re-sends
   the commanded state at once, and applies the fail state if the demand stays unknown
   for 30 min. The relay design's dead-man options (§5.2 a/b) are not pursued (owner, 2026-11-29).
@@ -177,7 +178,7 @@ driver of the live install for the day (no other session restarts Home Assistant
 3. Map every linked room to a **coordinator room** (`danfoss_rooms/bridge/rooms`, by name): its
    `room_id`, and check that all its heads are members and on `zigbee2mqtt`. **A linked room still
    on a gateway cannot be read on this source** (it would stay unknown, which holds the relay and,
-   after 30 min, applies the fail state ON): stop and decide (question 5).
+   after 30 min, applies the fail state ON; accepted, answer 5): note which ones, for the record.
 4. Write the mapping down (local notes, no real identifiers in the repositories).
 
 ### 2. Pairing in Zigbee2MQTT
@@ -204,11 +205,16 @@ driver of the live install for the day (no other session restarts Home Assistant
 6. Rename it in Zigbee2MQTT with a friendly name **without `/`** (for example `Relais Hc3`).
 7. Check Zigbee2MQTT's settings: availability **on** (so a lost relay shows `offline`); `cache_state`
    **on** (default; the heads' `heat_required` freshness relies on it). On the **relay only**, set the
-   device option `retain: true` (Rémi's decision, question 9): without it, a coordinator restart
+   device option `retain: true` (Rémi's decision, answer 9): without it, a coordinator restart
    leaves the relay's state unknown until the relay changes, which in shadow mode may be never.
-8. Read only: the relay's page shows its `state`. **Do not toggle it** (the first command is step 5,
+8. If the relay exposes **`power_on_behavior`**, set it to **`on`** (Rémi's decision, answer 3): a
+   relay back from a mains cut then runs the circuit instead of leaving it in standby. This is a
+   configuration write to the relay, done by Rémi from its Zigbee2MQTT page; read it back
+   (`power_on_behavior: "on"`). If it is not exposed, note it: a mains cut then leaves the circuit in
+   standby until the relay is commanded again (`relay_unavailable` in `bridge/relays`).
+9. Read only: the relay's page shows its `state`. **Do not toggle it** (the first command is step 5,
    supervised). Note the state read (`V0`).
-9. Record the interview (clusters, exposes, firmware) in the local validation notes, IEEE address
+10. Record the interview (clusters, exposes, firmware) in the local validation notes, IEEE address
    redacted.
 
 ### 3. Shadow on the Zigbee2MQTT source
@@ -254,7 +260,9 @@ unexplained relay change or unavailability, and the drive transitions judged pla
 Follows `ha-danfoss-ally` `docs/first-write-procedure.md` (generic procedure): one device, one driver
 of the live install, a baseline, an independent read-back, a way back, a record.
 
-Preconditions: the boiler room is back in service; Rémi in the boiler room; the manual way back to
+Preconditions: **relay entities in the `ha-danfoss-ally` Companion** that read
+`danfoss_rooms/bridge/relays` (state, target, reason, alarms) are released and installed (answer 7;
+a separate change, not this one): no real arming without them; the boiler room is back in service; Rémi in the boiler room; the manual way back to
 service located and usable; the independent read-back chosen **before** the write: the building A
 circuit's state at the boiler (pump, standby indication on the boiler's display, or an `ebusd`
 message if one shows it, design §5.3), plus the relay itself (LED/contact).
@@ -296,31 +304,25 @@ cold. Before the restart, Rémi chooses, with his own go-ahead:
 - **(c)** the rollback of design §6.3: remove it from Zigbee2MQTT, reset, add it back to the Danfoss
   gateway, re-link its rooms from the list of step 1.
 
-If Zigbee2MQTT exposes `power_on_behavior`, setting it to `on` would make a relay that comes back
-from a mains cut run the circuit instead of leaving it in standby. That is a write to the relay and a
-decision for Rémi (question 3).
+With `power_on_behavior: on` (step 2.8), a relay that comes back from a mains cut runs the circuit
+instead of leaving it in standby.
 
-## Questions for Rémi (open; each has a default in the code)
+## Rémi's answers (21/12/2026)
 
-1. **Asymmetric guards.** A switch to ON (safe state) is never delayed by the minimal delay or the
-   cap; only ON → OFF is. Default: yes. Alternative: hold both directions.
-2. **Drive rule values.** Default: the design's starting values (`on_delay_s` 120, `off_delay_s` 900,
-   `min_on_s` 600, `min_off_s` 300, one calling room, design question 8). The boiler manages its own
-   cycles (§8 answer 6), so these are anti-flap values for the pump and the standby only; stage A
-   observed the cloud switching with no delay. Keep, lower, or take the `baseline` rule?
-3. **`power_on_behavior`** (if exposed): `on` (a relay back from a mains cut runs the circuit) or leave
-   the relay's default (probably `off`, standby)?
-4. **CH button and external changes.** The keep-alive restores the commanded state within 15 min
-   after any change the coordinator did not command, including a press on the relay's CH button.
-   Should a manual change instead hold the drive off for a while (and for how long)?
-5. **Hc3's linked rooms.** Are they all coordinator rooms on Zigbee2MQTT by 23/12? A room still on a
-   gateway cannot be read here (no mixed fleet on this source); the relay would stay held, then go to
-   the fail state ON after 30 min.
-6. **Fail-safe delay.** 30 min of unknown demand before ON (design §5.4 alarm 7). Shorter?
-7. **Alarms.** Who receives them, and by which channel (design question 9)? The Companion does not
-   read `bridge/relays` yet.
-8. **Broker loss.** Accept "the relay keeps its last state" as the only behaviour when Mosquitto is
-   down (no software fallback is possible), or consider a dead-man in hardware (design §5.2 options,
-   set aside on 2026-11-29)?
-9. **`retain: true` on the relay** in Zigbee2MQTT (step 2.7), so that its state survives a
-   coordinator restart in shadow mode. Default assumed by the procedure: yes, on the relay only.
+No default of the code changes: every answer keeps the value already in place.
+
+1. **Asymmetric guards: yes.** A switch to ON (safe state) is never delayed by the minimal delay or
+   the cap; only ON → OFF is held back.
+2. **Drive rule: the design's starting values** (`on_delay_s` 120, `off_delay_s` 900, `min_on_s` 600,
+   `min_off_s` 300, one calling room is enough). To be adjusted after observation.
+3. **`power_on_behavior`: `on`**, if Zigbee2MQTT exposes it (procedure step 2.8).
+4. **Manual change or CH button:** kept as is: the keep-alive restores the commanded state within
+   15 min at most. The manual way back in the boiler room covers the real cases.
+5. **Hc3's linked rooms still on a gateway:** their demand stays unknown, which triggers the fail
+   state ON after 30 min. Accepted; Rémi confirms the list on Wednesday (step 1).
+6. **Fail-safe delay: 30 min**, unchanged.
+7. **Alarms:** before any real arming of the drive, the `ha-danfoss-ally` Companion must have relay
+   entities that read `bridge/relays` (state, target, reason, alarms). Precondition of step 5
+   (stage C); a separate change.
+8. **Broker loss: accepted**, the relay keeps its last state.
+9. **`retain: true`** on this relay only in Zigbee2MQTT: yes (step 2.7).
