@@ -59,6 +59,11 @@ A standalone, read-only aggregator for heads on a Zigbee2MQTT coordinator with n
 and no cloud. It keeps its own room store, publishes `bridge/rooms` and `bridge/heat_demand` under
 its **own** prefix, and answers `bridge/request/room/*` (`docs/z2m-cloud-parity.md` §6).
 
+Its retained views are published **on change** only, and Zigbee2MQTT state traffic is flushed at
+most once per tick (`tick_interval_s`, 15 s); a broker reconnection resends everything. Requests are
+idempotent: send a unique `transaction` with each one; a redelivered request is answered again
+without being applied twice.
+
 ```bash
 danfoss-room-coordinator --source-prefix zigbee2mqtt --base-topic danfoss-rooms --store-path rooms.json
 ```
