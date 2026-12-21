@@ -30,6 +30,7 @@ import os
 import signal
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -127,6 +128,11 @@ _DEFAULT_COMFORT_C = 21.0
 _DEFAULT_SETBACK_C = 17.0
 _DEFAULT_PAUSE_C = 15.0
 _VALID_MODES = frozenset({"schedule", "manual", "pause"})
+# Idempotent requests: a ``transaction`` already handled is answered again from this bounded
+# window (QoS 1 redelivery after a reconnect) instead of being applied a second time.
+TRANSACTION_CACHE_MAX = 256
+TRANSACTION_CACHE_TTL_S = 600.0
+_DUPLICATE = object()
 
 
 def _as_text(raw: str | bytes) -> str:
@@ -147,6 +153,23 @@ def _extract_room_id(payload: Mapping[str, Any]) -> str:
         if rid:
             return rid
     raise RoomStoreError("room_id is required")
+
+
+class _ReconnectCountingTransport(PahoMqttTransport):
+    """Paho transport that counts successful (re)connections in ``connect_generation``.
+
+    A broker outage usually lasts less than a tick (paho reconnects after 2 s), so polling
+    ``connected`` would miss it; the coordinator compares this counter at each tick instead.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.connect_generation = 0
+
+    def _on_connect(self, client: Any, _userdata: Any, _flags: Any, rc: int) -> None:
+        super()._on_connect(client, _userdata, _flags, rc)
+        if rc == 0:
+            self.connect_generation += 1
 
 
 class RoomCoordinator:
@@ -260,6 +283,18 @@ class RoomCoordinator:
         self._jobs: list[threading.Thread] = []
         self._tick_thread: threading.Thread | None = None
 
+        # Publish on change: last payload sent per retained topic (heat demand without its ``ts``).
+        # State and availability messages only mark the views dirty; the tick publishes them, so a
+        # busy Zigbee network costs at most one publication per tick (incident of 21/12/2026).
+        self._pub_lock = threading.Lock()
+        self._published: dict[str, str] = {}
+        self._heat_demand_last: float | None = None
+        self._was_connected: bool | None = None
+        self._connect_generation: int | None = None
+        # (action, transaction) -> (monotonic time, payload digest, reply JSON or None if pending)
+        self._txn_lock = threading.Lock()
+        self._txn: OrderedDict[tuple[str, str], tuple[float, str, str | None]] = OrderedDict()
+
     @property
     def base_topic(self) -> str:
         return self._base
@@ -277,7 +312,9 @@ class RoomCoordinator:
         self._tx.subscribe(f"{self._base}/bridge/request/#", self._on_request)
         if self._enable_holidays:
             self._reconcile_holidays(self._wall_now())
-        self.republish()
+        self._was_connected = self._transport_connected()
+        self._connect_generation = self._transport_generation()
+        self.republish(force=True)
         if self._tick_interval_s > 0:
             self._tick_thread = threading.Thread(
                 target=self._tick_loop,
@@ -330,12 +367,10 @@ class RoomCoordinator:
         telemetry_writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
         reconcile_writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
         window_writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
-        holiday_changed = False
-        blocked_changed = False
 
         with self._lock:
             if self._enable_holidays:
-                holiday_changed = self._reconcile_holidays(wall)
+                self._reconcile_holidays(wall)
 
             for room in self._store.rooms():
                 if room.room_id not in self._armed_rooms:
@@ -355,12 +390,9 @@ class RoomCoordinator:
                         )
                     )
                 if self._reconcile_drift:
-                    before_blocked = self._reconcile.blocked_members(room)
                     reconcile_writes.extend(
                         self._reconcile.evaluate_room(room, members, now=mono, wall_now=wall)
                     )
-                    if self._reconcile.blocked_members(room) != before_blocked:
-                        blocked_changed = True
                 if self._propagate_window_open:
                     window_writes.extend(self._windows.evaluate_room(room, members, now=mono))
 
@@ -369,7 +401,9 @@ class RoomCoordinator:
             all_writes = all_writes[: self._max_writes_per_tick]
         self._publish_writes(all_writes)
 
-        if reconcile_writes or blocked_changed or holiday_changed:
+        if not self._check_reconnect():
+            # Every tick recomputes the views; ``republish`` only sends what changed (plus the heat
+            # demand heartbeat). This is where state/availability changes are flushed.
             self.republish()
 
         self._tick_relay_shadow(mono, wall)
@@ -505,7 +539,7 @@ class RoomCoordinator:
             reactive_writes = self._evaluate_event_driven_locked(key, dev, now)
 
         self._publish_writes(reactive_writes)
-        self.republish()
+        self._republish_soon()
 
     def _evaluate_event_driven_locked(
         self, dev_addr: str, dev: DanfossDevice, now: float
@@ -558,7 +592,7 @@ class RoomCoordinator:
                 normalize_address(dev.id), dev, now
             )
         self._publish_writes(reactive_writes)
-        self.republish()
+        self._republish_soon()
 
     # --- publication ----------------------------------------------------------------------------
 
@@ -570,8 +604,70 @@ class RoomCoordinator:
                 out.append(dev)
         return out
 
-    def republish(self) -> None:
-        """Recompute and publish ``bridge/rooms``, ``bridge/holidays``, ``bridge/heat_demand``."""
+    def _transport_connected(self) -> bool | None:
+        connected = getattr(self._tx, "connected", None)
+        return connected if isinstance(connected, bool) else None
+
+    def _republish_soon(self) -> None:
+        """Publish the views at the next tick (at once when no tick runs)."""
+        if self._tick_interval_s <= 0:
+            self.republish()
+
+    def _transport_generation(self) -> int | None:
+        generation = getattr(self._tx, "connect_generation", None)
+        return generation if isinstance(generation, int) else None
+
+    def _check_reconnect(self) -> bool:
+        """Detect a broker reconnection since the last tick; resend everything if so.
+
+        A transport exposing ``connect_generation`` (count of successful connections) catches an
+        outage shorter than a tick; otherwise a ``connected`` False -> True edge between two ticks.
+        """
+        connected = self._transport_connected()
+        generation = self._transport_generation()
+        if generation is not None:
+            reconnected = generation != self._connect_generation and connected is not False
+            if reconnected:
+                self._connect_generation = generation
+        else:
+            reconnected = connected is True and self._was_connected is False
+        if connected is not None:
+            self._was_connected = connected
+        if reconnected:
+            self.on_broker_reconnect()
+        return reconnected
+
+    def on_broker_reconnect(self) -> None:
+        """Resend the full state once after a broker reconnection.
+
+        The broker may have replaced ``bridge/state`` by the ``offline`` last will, and a
+        publication made while disconnected may be lost: forget what was sent and send it all.
+        """
+        _LOGGER.info("room coordinator: broker reconnected, republishing the full state")
+        self._tx.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
+        self.republish(force=True)
+
+    def _publish_retained_if_changed(
+        self, topic: str, payload: str, key: str, *, force: bool, record: bool
+    ) -> bool:
+        """Publish ``payload`` unless ``key`` equals the last one sent. Caller holds _pub_lock."""
+        if not force and self._published.get(topic) == key:
+            return False
+        self._tx.publish(topic, payload, retain=True)
+        if record:
+            self._published[topic] = key
+        else:
+            self._published.pop(topic, None)
+        return True
+
+    def republish(self, *, force: bool = False) -> None:
+        """Recompute ``bridge/rooms``, ``bridge/holidays``, ``bridge/heat_demand``; publish changes.
+
+        A topic is published only when its serialized content differs from the last one sent, or
+        with ``force`` (start, ``refresh`` request, broker reconnection). ``bridge/heat_demand``
+        carries a timestamp and a validity window: it is compared without ``ts`` and resent at
+        least every third of its validity so a consumer never sees it expire.
+        """
         with self._lock:
             wall_now = self._wall_now()
             rooms = self._store.rooms()
@@ -594,13 +690,36 @@ class RoomCoordinator:
                 names[room.room_id] = room.name
             holidays_payload = build_holidays_view(self._store.holidays(), now=wall_now)
 
-        self._tx.publish(f"{self._base}/bridge/rooms", json.dumps(views), retain=True)
-        self._tx.publish(f"{self._base}/bridge/holidays", json.dumps(holidays_payload), retain=True)
-        self._tx.publish(
-            f"{self._base}/bridge/heat_demand",
-            json.dumps(build_heat_demand(heat_members, names, valid_for_s=self._valid)),
-            retain=True,
-        )
+            heat = build_heat_demand(heat_members, names, valid_for_s=self._valid)
+
+        rooms_json = json.dumps(views)
+        holidays_json = json.dumps(holidays_payload)
+        heat_key = json.dumps({k: v for k, v in heat.items() if k != "ts"}, sort_keys=True)
+        # A publication made while the transport reports a disconnection is not remembered, so the
+        # next tick sends it again.
+        record = self._transport_connected() is not False
+        mono = self._now()
+        with self._pub_lock:
+            self._publish_retained_if_changed(
+                f"{self._base}/bridge/rooms", rooms_json, rooms_json, force=force, record=record
+            )
+            self._publish_retained_if_changed(
+                f"{self._base}/bridge/holidays",
+                holidays_json,
+                holidays_json,
+                force=force,
+                record=record,
+            )
+            heartbeat = max(1.0, self._valid / 3)
+            stale = self._heat_demand_last is None or mono - self._heat_demand_last >= heartbeat
+            if self._publish_retained_if_changed(
+                f"{self._base}/bridge/heat_demand",
+                json.dumps(heat),
+                heat_key,
+                force=force or stale,
+                record=record,
+            ):
+                self._heat_demand_last = mono if record else None
 
     def _publish_writes(self, writes: Sequence[tuple[DanfossDevice, dict[str, Any]]]) -> None:
         for dev, payload in writes:
@@ -617,6 +736,8 @@ class RoomCoordinator:
         if not topic.startswith(prefix):
             return
         action = topic[len(prefix) :]
+        if self._transaction_begin(action, raw) is _DUPLICATE:
+            return
         if action == _SETPOINT_ACTION:
             self._on_set_setpoint(raw)
             return
@@ -639,12 +760,62 @@ class RoomCoordinator:
             self._on_set_settings(raw)
             return
         reply = self._handle_request(action, raw)
-        self._tx.publish(f"{self._base}/bridge/response/{action}", json.dumps(reply), retain=False)
+        self._send_response(action, reply)
 
     def _respond(self, action: str, reply: dict[str, Any], transaction: Any) -> None:
         if transaction is not None:
             reply["transaction"] = transaction
-        self._tx.publish(f"{self._base}/bridge/response/{action}", json.dumps(reply), retain=False)
+        self._send_response(action, reply)
+
+    def _send_response(self, action: str, reply: dict[str, Any]) -> None:
+        """Publish a request response at once and remember it for its ``transaction``."""
+        text = json.dumps(reply)
+        self._tx.publish(f"{self._base}/bridge/response/{action}", text, retain=False)
+        transaction = reply.get("transaction")
+        if transaction is None:
+            return
+        key = (action, json.dumps(transaction, sort_keys=True))
+        with self._txn_lock:
+            entry = self._txn.get(key)
+            if entry is not None:
+                self._txn[key] = (entry[0], entry[1], text)
+
+    def _transaction_begin(self, action: str, raw: str | bytes) -> object | None:
+        """Register a request's ``transaction``; return ``_DUPLICATE`` for a repeated one.
+
+        A repeated request (same action, same ``transaction``, same payload) inside the bounded
+        window gets the response already sent, or nothing while the first one is still running;
+        it is never applied twice. A request without ``transaction`` is not tracked.
+        """
+        try:
+            payload = json.loads(_as_text(raw)) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(payload, dict) or payload.get("transaction") is None:
+            return None
+        key = (action, json.dumps(payload["transaction"], sort_keys=True))
+        digest = json.dumps(payload, sort_keys=True, default=str)
+        now = self._now()
+        with self._txn_lock:
+            while self._txn:
+                oldest_key, (seen, _d, _r) = next(iter(self._txn.items()))
+                if now - seen < TRANSACTION_CACHE_TTL_S and len(self._txn) < TRANSACTION_CACHE_MAX:
+                    break
+                self._txn.pop(oldest_key)
+            entry = self._txn.get(key)
+            if entry is None or entry[1] != digest:
+                self._txn[key] = (now, digest, None)
+                self._txn.move_to_end(key)
+                return key
+            cached = entry[2]
+        _LOGGER.info(
+            "room coordinator: duplicate request %s (transaction %s) not applied again",
+            action,
+            key[1],
+        )
+        if cached is not None:
+            self._tx.publish(f"{self._base}/bridge/response/{action}", cached, retain=False)
+        return _DUPLICATE
 
     def _parse_armed_room_request(
         self, action: str, raw: str | bytes, gate_label: str
@@ -1564,7 +1735,7 @@ class RoomCoordinator:
                 or action in _ROOM_STORE_ACTIONS
                 or action.startswith("holiday/")
             ):
-                self.republish()
+                self.republish(force=action == "refresh")
         if transaction is not None:
             reply["transaction"] = transaction
         return reply
@@ -1620,13 +1791,27 @@ class RoomCoordinator:
             known_room_ids=known,
             default_tz=wall.tzinfo,
         )
+        name = str(payload.get("name") or "Holiday").strip() or "Holiday"
+        holiday_id = str(payload.get("holiday_id") or "").strip() or None
+        if holiday_id is None:
+            # A creation identical to an existing holiday is a repeated request (a retry after a
+            # lost response, or a redelivery without ``transaction``): answer with the existing one.
+            for existing in self._store.holidays():
+                if (
+                    existing.name == name
+                    and existing.start == start_s
+                    and existing.end == end_s
+                    and float(existing.temperature) == float(temp)
+                    and set(existing.room_ids) == set(room_ids)
+                ):
+                    return {"holiday": existing.to_dict(), "duplicate": True}
         hol: CoordinatorHoliday = self._store.upsert_holiday(
             start=start_s,
             end=end_s,
             temperature=temp,
             room_ids=room_ids,
-            name=str(payload.get("name") or "Holiday"),
-            holiday_id=payload.get("holiday_id"),
+            name=name,
+            holiday_id=holiday_id,
         )
         if self._enable_holidays:
             self._reconcile_holidays(wall)
@@ -1956,7 +2141,7 @@ def run_coordinator(
     """Connect, run the coordinator, and block until ``stop_event`` is set (or SIGINT/SIGTERM)."""
     own_transport = transport is None
     if transport is None:
-        paho = PahoMqttTransport(
+        paho = _ReconnectCountingTransport(
             host=config.mqtt_host,
             port=config.mqtt_port,
             base_topic=config.base_topic,

@@ -56,6 +56,18 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.12.1** — `room_coordinator`: publish on change. `bridge/rooms`, `bridge/holidays` and
+  `bridge/heat_demand` are sent only when their serialized content changes (heat demand compared
+  without `ts`, resent every third of `valid_for_s` so it never expires). Zigbee2MQTT state and
+  availability messages no longer republish at once: the tick flushes them, at most once per
+  `tick_interval_s`. Request responses still leave at once; `refresh` forces a full publication.
+  After a broker reconnection (seen at the next tick) the coordinator resends `bridge/state`
+  `online` and every view. Idempotent requests: a repeated `bridge/request/*` with the same
+  `transaction` and payload (QoS 1 redelivery) is answered with the response already sent and
+  never applied twice (window of 256 entries / 10 min); a `holiday/set` without `holiday_id`
+  identical to an existing holiday returns that holiday (`"duplicate": true`) instead of creating
+  another one. Fixes the incident of 21/12/2026 (Home Assistant's MQTT client dropped every 3–5
+  minutes under ~95 republications a minute per topic).
 - **0.4.2** — `z2m_contract`: decode real Zigbee2MQTT 2.x string enums (`thermostat_orientation`
   `horizontal`/`vertical`, `viewing_direction` `normal`/`flipped`, `keypad_lockout` `lock1`).
   `bridge_daemon`: auto-generate and persist a dedicated 44-hex `device_id` when omitted.

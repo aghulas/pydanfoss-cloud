@@ -97,6 +97,7 @@ def test_rooms_aggregate_reported_state() -> None:
         "zigbee2mqtt/liv_2",
         {"local_temperature": 22.0, "occupied_heating_setpoint": 21.0, "pi_heating_demand": 0},
     )
+    coord.tick()  # state messages are flushed by the tick (publish on change)
 
     rooms = json.loads(tx.last("danfoss-rooms/bridge/rooms"))
     assert len(rooms) == 1
@@ -118,6 +119,7 @@ def test_availability_offline_marks_room_offline() -> None:
     tx.inject("zigbee2mqtt/bridge/devices", [_descriptor("liv_1", "0xAAAA")])
     assert json.loads(tx.last("danfoss-rooms/bridge/rooms"))[0]["online"] is True
     tx.inject("zigbee2mqtt/liv_1/availability", "offline")
+    coord.tick()
     assert json.loads(tx.last("danfoss-rooms/bridge/rooms"))[0]["online"] is False
 
 
@@ -237,6 +239,7 @@ def test_sensor_feeds_room_temperature() -> None:
     )
     tx.inject("zigbee2mqtt/liv_1", {"local_temperature": 18.0})
     tx.inject("zigbee2mqtt/sens_1", {"temperature": 20.5, "humidity": 44.0})
+    coord.tick()
     room = json.loads(tx.last("danfoss-rooms/bridge/rooms"))[0]
     assert room["temperature"] == 20.5
     assert room["humidity"] == 44.0
