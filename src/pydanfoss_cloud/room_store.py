@@ -474,6 +474,13 @@ class RoomStore:
             seen.setdefault(normalize_address(addr), addr)
         return tuple(seen.values())
 
+    def check_members_free(self, members: Iterable[str], *, owner: str | None) -> None:
+        """Raise :class:`RoomStoreError` if a member belongs to a room other than ``owner``.
+
+        Read only: lets a caller validate a whole request before mutating anything.
+        """
+        self._check_owner_free(self._clean_members(members), owner=owner)
+
     def _check_owner_free(self, members: tuple[str, ...], *, owner: str | None) -> None:
         """Enforce §5.1: no member may already belong to a different room."""
         wanted = {normalize_address(m) for m in members}

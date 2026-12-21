@@ -66,6 +66,17 @@ from .room_control import (
     RoomTelemetryTracker,
     WindowPropagationTracker,
 )
+from .room_plan import (
+    STEP_HOLIDAY,
+    STEP_ROOM,
+    STEP_SCHEDULE,
+    STEP_SETTINGS,
+    PlanError,
+    PlanStep,
+    RoomPlan,
+    diff_plan,
+    parse_plan,
+)
 from .room_store import (
     CoordinatorHoliday,
     CoordinatorRoom,
@@ -132,6 +143,7 @@ _MODE_ACTION = "room/set-mode"
 _SETTINGS_ACTION = "room/set-settings"
 # Response topic of the one-off job that sends a new room's settings (site defaults) to its heads.
 _APPLY_DEFAULTS_ACTION = "room/apply-defaults"
+_APPLY_PLAN_ACTION = "room/apply-plan"
 
 DEFAULT_SETPOINT_TIMEOUT_S = 30.0
 DEFAULT_SETPOINT_RETRIES = 2
@@ -351,6 +363,8 @@ class RoomCoordinator:
         # (action, transaction) -> (monotonic time, payload digest, reply JSON or None if pending)
         self._txn_lock = threading.Lock()
         self._txn: OrderedDict[tuple[str, str], tuple[float, str, str | None]] = OrderedDict()
+        # Rooms with a ``room/apply-plan`` job running (a second plan on the room is refused).
+        self._plans_running: set[str] = set()
 
     @property
     def base_topic(self) -> str:
@@ -874,6 +888,9 @@ class RoomCoordinator:
         if action == _SETTINGS_ACTION:
             self._on_set_settings(raw)
             return
+        if action == _APPLY_PLAN_ACTION:
+            self._on_apply_plan(raw)
+            return
         reply = self._handle_request(action, raw)
         self._send_response(action, reply)
 
@@ -1272,6 +1289,31 @@ class RoomCoordinator:
         want_schedule_active: bool,
         transaction: Any,
     ) -> None:
+        heads = self._schedule_heads(present, absent, day_payloads, prog_mode, want_schedule_active)
+        data: dict[str, Any] = {"target": {"type": "room", "id": room_id}, "written": True}
+        if action in _SCHEDULE_RESTORE_ACTIONS:
+            data["restored"] = True
+        reply = {
+            "status": "ok",
+            "job_status": _job_status(heads),
+            "room_id": room_id,
+            "programming_operation_mode": prog_mode,
+            "heads": [h.to_dict() for h in heads],
+            "data": data,
+        }
+        self._respond(action, reply, transaction)
+        self.republish()
+
+    def _schedule_heads(
+        self,
+        present: list[DanfossDevice],
+        absent: list[str],
+        day_payloads: list[dict[str, Any]],
+        prog_mode: str,
+        want_schedule_active: bool,
+    ) -> list[HeadWriteResult]:
+        """Write the 7 day payloads + programming mode on each present head and confirm."""
+
         def _write_head(dev: DanfossDevice) -> None:
             for p in day_payloads:
                 self._publish_payload(dev, p)
@@ -1299,19 +1341,7 @@ class RoomCoordinator:
                     detail="member not reported by the bridge",
                 )
             )
-        data: dict[str, Any] = {"target": {"type": "room", "id": room_id}, "written": True}
-        if action in _SCHEDULE_RESTORE_ACTIONS:
-            data["restored"] = True
-        reply = {
-            "status": "ok",
-            "job_status": _job_status(heads),
-            "room_id": room_id,
-            "programming_operation_mode": prog_mode,
-            "heads": [h.to_dict() for h in heads],
-            "data": data,
-        }
-        self._respond(action, reply, transaction)
-        self.republish()
+        return heads
 
     def _on_set_comfort_setback(self, action: str, raw: str | bytes) -> None:
         parsed = self._parse_armed_room_request(action, raw, "comfort/setback write")
@@ -1639,6 +1669,25 @@ class RoomCoordinator:
         transaction: Any,
         action: str = _SETTINGS_ACTION,
     ) -> None:
+        heads = self._settings_heads(room, cleaned, present, absent)
+        reply = {
+            "status": "ok",
+            "job_status": _job_status(heads),
+            "room_id": room.room_id,
+            "settings": cleaned,
+            "heads": [h.to_dict() for h in heads],
+        }
+        self._respond(action, reply, transaction)
+        self.republish()
+
+    def _settings_heads(
+        self,
+        room: CoordinatorRoom,
+        cleaned: dict[str, Any],
+        present: list[DanfossDevice],
+        absent: list[str],
+    ) -> list[HeadWriteResult]:
+        """Write room settings on each present head that differs (§5.8) and confirm."""
         in_schedule_mode = str(room.desired.get("mode") or "schedule").strip().lower() == "schedule"
 
         def _head_payload(dev: DanfossDevice) -> dict[str, Any]:
@@ -1716,15 +1765,7 @@ class RoomCoordinator:
                     detail="member not reported by the bridge",
                 )
             )
-        reply = {
-            "status": "ok",
-            "job_status": _job_status(heads),
-            "room_id": room.room_id,
-            "settings": cleaned,
-            "heads": [h.to_dict() for h in heads],
-        }
-        self._respond(action, reply, transaction)
-        self.republish()
+        return heads
 
     def _start_pending_settings_job(
         self, room: CoordinatorRoom, members: list[DanfossDevice]
@@ -1753,6 +1794,265 @@ class RoomCoordinator:
             None,
             _APPLY_DEFAULTS_ACTION,
         )
+
+    # --- room/apply-plan ------------------------------------------------------------------------
+
+    def _on_apply_plan(self, raw: str | bytes) -> None:
+        """Validate a room plan, diff it with the stored room, apply only what differs.
+
+        Steps in order: room (store), schedule, settings, holiday. Never changes the arming: on a
+        room that is not armed only the store step runs. ``dry_run`` answers the diff and writes
+        nothing. One job runs the head steps in sequence and stops at the first failure.
+        """
+        action = _APPLY_PLAN_ACTION
+        try:
+            payload = json.loads(_as_text(raw)) if raw else {}
+            if not isinstance(payload, dict):
+                raise PlanError("request payload must be a JSON object")
+        except (ValueError, UnicodeDecodeError) as err:
+            self._respond(action, {"status": "error", "error": f"invalid JSON: {err}"}, None)
+            return
+        transaction = payload.get("transaction")
+        dry_run = payload.get("dry_run", False)
+        wall = self._wall_now()
+        try:
+            if not isinstance(dry_run, bool):
+                raise PlanError("dry_run must be a boolean")
+            with self._lock:
+                plan = parse_plan(
+                    payload.get("plan"),
+                    store=self._store,
+                    present_of=self._members_of,
+                    default_settings=self._default_room_settings,
+                    default_prefix=self._source,
+                    default_tz=wall.tzinfo,
+                )
+                if plan.room_id in self._plans_running:
+                    raise PlanError(f"a plan is already running on room {plan.room_id!r}")
+                room = self._plan_room(plan.room_id)
+                holiday = None
+                if plan.holiday is not None:
+                    with contextlib.suppress(RoomStoreError):
+                        holiday = self._store.get_holiday(plan.holiday["holiday_id"])
+                steps = diff_plan(
+                    plan, room, holiday, self._members_of(plan.members), default_tz=wall.tzinfo
+                )
+                armed = plan.room_id in self._armed_rooms
+        except PlanError as err:
+            self._respond(
+                action, {"status": "error", "error": str(err), "job_status": "failed"}, transaction
+            )
+            return
+
+        results = {step.name: self._plan_step_result(step) for step in steps}
+        base = {"room_id": plan.room_id, "armed": armed, "dry_run": dry_run}
+        if dry_run:
+            for step in steps[1:]:
+                if step.needed and not armed:
+                    results[step.name].update(status="skipped", reason="not_armed")
+            self._respond(
+                action, {"status": "ok", **base, "steps": list(results.values())}, transaction
+            )
+            return
+
+        _LOGGER.info(
+            "room coordinator: apply-plan on room %s (armed=%s): %s",
+            plan.room_id,
+            armed,
+            [s.name for s in steps if s.needed] or "nothing to do",
+        )
+        try:
+            with self._lock:
+                self._apply_plan_room(plan, steps[0])
+        except RoomStoreError as err:
+            results[STEP_ROOM].update(status="failed", error=str(err))
+            for step in steps[1:]:
+                results[step.name]["status"] = "not_run"
+            self._respond(
+                action,
+                {"status": "ok", **base, "job_status": "failed", "steps": list(results.values())},
+                transaction,
+            )
+            return
+        if steps[0].needed:
+            results[STEP_ROOM]["status"] = "applied"
+            self.republish()
+
+        if not armed:
+            for step in steps[1:]:
+                if step.needed:
+                    results[step.name].update(status="skipped", reason="not_armed")
+            self._respond(
+                action,
+                {
+                    "status": "ok",
+                    **base,
+                    "job_status": "applied",
+                    "warning": "room not armed: stored only, no head written",
+                    "steps": list(results.values()),
+                },
+                transaction,
+            )
+            return
+
+        with self._lock:
+            self._plans_running.add(plan.room_id)
+        self._spawn_job(
+            f"apply-plan-{plan.room_id}",
+            self._run_plan_job,
+            plan,
+            steps,
+            results,
+            base,
+            transaction,
+        )
+
+    @staticmethod
+    def _plan_step_result(step: PlanStep) -> dict[str, Any]:
+        out = step.to_dict()
+        out["status"] = "planned" if step.needed else "skipped"
+        return out
+
+    def _plan_room(self, room_id: str) -> CoordinatorRoom | None:
+        try:
+            return self._store.get(room_id)
+        except RoomStoreError:
+            return None
+
+    def _apply_plan_room(self, plan: RoomPlan, step: PlanStep) -> None:
+        """Step 1, store only: create the room or bring name, members and sensor in line."""
+        if not step.needed:
+            return
+        changes = step.changes
+        if changes.get("create"):
+            # Settings come from the plan's settings step, not from a pending template.
+            self._store.create(
+                name=plan.name,
+                prefix=plan.prefix,
+                members=plan.members,
+                sensor=plan.sensor,
+                home_id=plan.home_id,
+                room_id=plan.room_id,
+            )
+            return
+        if "name" in changes:
+            self._store.rename(plan.room_id, plan.name)
+        if "members" in changes:
+            self._store.set_members(plan.room_id, plan.members)
+        if "sensor" in changes:
+            self._store.set_sensor(plan.room_id, plan.sensor)
+
+    def _run_plan_job(
+        self,
+        plan: RoomPlan,
+        steps: list[PlanStep],
+        results: dict[str, dict[str, Any]],
+        base: dict[str, Any],
+        transaction: Any,
+    ) -> None:
+        failed = False
+        try:
+            for step in steps[1:]:
+                result = results[step.name]
+                if not step.needed:
+                    continue
+                if failed:
+                    result["status"] = "not_run"
+                    continue
+                if step.name == STEP_SCHEDULE:
+                    heads = self._plan_schedule_step(plan)
+                elif step.name == STEP_SETTINGS:
+                    heads = self._plan_settings_step(plan, step)
+                else:
+                    heads = []
+                    self._plan_holiday_step(plan, result)
+                if step.name != STEP_HOLIDAY:
+                    status = _job_status(heads)
+                    result["job_status"] = status
+                    result["heads"] = [h.to_dict() for h in heads]
+                    if status != HEAD_APPLIED:
+                        result["status"] = "failed"
+                        failed = True
+                        continue
+                result["status"] = "applied"
+        except (RoomStoreError, HolidayValidationError, ValueError) as err:
+            failed = True
+            for step in steps[1:]:
+                if results[step.name]["status"] == "planned":
+                    results[step.name].update(status="failed", error=str(err))
+                    break
+        finally:
+            with self._lock:
+                self._plans_running.discard(plan.room_id)
+        reply = {
+            "status": "ok",
+            **base,
+            "job_status": "failed" if failed else "applied",
+            "steps": list(results.values()),
+        }
+        self._respond(_APPLY_PLAN_ACTION, reply, transaction)
+        self.republish()
+
+    def _plan_schedule_step(self, plan: RoomPlan) -> list[HeadWriteResult]:
+        assert plan.days is not None and plan.comfort is not None and plan.setback is not None
+        with self._lock:
+            room = self._store.get(plan.room_id)
+            preheat = (
+                plan.preheat if plan.preheat is not None else bool(room.desired.get("preheat"))
+            )
+            # A room on holiday stays on holiday: the days are written, the mode is not touched.
+            on_holiday = str(room.desired.get("mode") or "") == "holiday"
+            self._store.set_schedule(
+                plan.room_id,
+                {"comfort": plan.comfort, "setback": plan.setback, "days": plan.days},
+            )
+            updates: dict[str, Any] = {
+                "comfort": plan.comfort,
+                "setback": plan.setback,
+                "preheat": preheat,
+            }
+            if not on_holiday:
+                updates["mode"] = "schedule"
+            self._store.update_desired(
+                plan.room_id, updates, remove_keys=() if on_holiday else ("setpoint",)
+            )
+            self._reconcile.reset_room(plan.room_id)
+        self.republish()
+        present, absent = self._split_members(room)
+        if on_holiday:
+            prog_mode, want_schedule = "setpoint", False
+        else:
+            prog_mode = "schedule_with_preheat" if preheat else "schedule"
+            want_schedule = True
+        self._capture_baselines(present)
+        return self._schedule_heads(present, absent, plan.day_payloads, prog_mode, want_schedule)
+
+    def _plan_settings_step(self, plan: RoomPlan, step: PlanStep) -> list[HeadWriteResult]:
+        cleaned = dict(step.changes)
+        with self._lock:
+            room = self._store.update_desired(plan.room_id, cleaned)
+            self._reconcile.reset_room(plan.room_id)
+        self.republish()
+        present, absent = self._split_members(room)
+        self._capture_baselines(present)
+        return self._settings_heads(room, cleaned, present, absent)
+
+    def _plan_holiday_step(self, plan: RoomPlan, result: dict[str, Any]) -> None:
+        assert plan.holiday is not None
+        hol = plan.holiday
+        with self._lock:
+            self._store.upsert_holiday(
+                start=hol["start"],
+                end=hol["end"],
+                temperature=hol["temperature"],
+                room_ids=[plan.room_id],
+                name=hol["name"],
+                holiday_id=hol["holiday_id"],
+            )
+            if self._enable_holidays:
+                self._reconcile_holidays(self._wall_now())
+            result["active"] = self._store.get_holiday(hol["holiday_id"]).active
+        self.republish()
 
     # --- Stage 7: holidays ---------------------------------------------------------------------
 

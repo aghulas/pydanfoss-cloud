@@ -62,6 +62,22 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `room_plan` (new) and `room_coordinator`: idempotent
+  `<base>/bridge/request/room/apply-plan` `{transaction, dry_run?, plan}`. The plan (members as
+  addresses or `{ieee}` entries, `sensor`, `schedule` `{days: [..], start, end}` or a day
+  mapping, `comfort`, `setback`, `preheat`, `settings`, `holiday` `{holiday_id, start, end,
+  temperature}`) is fully validated before any write (owner of each member, schedule, bounds,
+  `validate_room_settings` with `default_room_settings` under the plan's `settings`,
+  `validate_holiday`; a holiday needs a fixed `holiday_id` and an explicit `start`, and may not
+  cover another room). The coordinator diffs it with the stored room and the heads' reported
+  settings and applies only what differs, in order: room (store), schedule, settings, holiday;
+  one job, stops at the first step whose `job_status` is not `applied` (later steps `not_run`),
+  no retry. The reply lists every step (`skipped` / `applied` / `failed` / `not_run`, changes,
+  per-head results). Never changes the arming: on a room that is not armed only the store step
+  runs, the others are `skipped` with `reason: not_armed`. `dry_run` returns the diff and writes
+  nothing. A rerun of the same plan does nothing; during an active holiday the schedule step does
+  not touch the mode. `per_head` extras (exercise, orientation) are refused for now. A second plan
+  on a room while one runs is refused.
 - **Unreleased** — `room_coordinator` / `room_store`: site template of room settings. Option
   `default_room_settings` (object, empty by default = unchanged behaviour; CLI
   `--default-room-settings JSON`, env `DANFOSS_DEFAULT_ROOM_SETTINGS`), keys of
