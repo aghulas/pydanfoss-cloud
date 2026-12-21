@@ -209,6 +209,9 @@ class DanfossDevice:
     relay_on: bool | None = None  # DP 1 on a boiler relay (category "kg"); None otherwise
     faults: list[dict[str, Any]] = field(default_factory=list)
     dps: dict[str, Any] = field(default_factory=dict)
+    # ZigBee firmware version (sub.list ``verSw``), Zigbee2MQTT's ``software_build_id``; None =
+    # not read (the bridge fills it from its firmware poll, never from a guess).
+    software_build_id: str | None = None
 
     @property
     def is_head(self) -> bool:

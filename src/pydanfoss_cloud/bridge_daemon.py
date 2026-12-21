@@ -24,7 +24,7 @@ import signal
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -52,6 +52,7 @@ from .descriptor import (
     build_info,
     rooms_by_id,
 )
+from .firmware import DEFAULT_FIRMWARE_INTERVAL, FirmwareTracker, async_run_firmware
 from .head_schedule import DEFAULT_AUDIT_INTERVAL, async_run_audit
 from .head_settings import (
     SETTING_KEYS,
@@ -154,6 +155,12 @@ class BridgeConfig:
     # ``local`` extra (tinytuya); without it the audit publishes nothing.
     head_schedule_audit: bool = False
     head_schedule_interval: int = DEFAULT_AUDIT_INTERVAL
+    # Firmware tracking (``firmware``, read only): every ``firmware_interval`` seconds, three
+    # reads per gateway (never one per head), plus the message center's firmware messages every
+    # 30 min. Publishes ``bridge/gateways``, ``software_build_id`` in ``bridge/devices`` and a
+    # ``firmware_changed`` ``bridge/event``; the last versions seen are kept in ``state_dir``.
+    # 0 (or less) = off: no request, no topic. A non-zero value under an hour is raised to one.
+    firmware_interval: int = DEFAULT_FIRMWARE_INTERVAL
 
     @property
     def has_cloud_credentials(self) -> bool:
@@ -366,6 +373,10 @@ class StandaloneDanfoss2MqttDaemon:
         self._last_descriptor: dict[str, Any] | None = None
         self._last_info: dict[str, Any] | None = None
         self._descriptor_cleared = False
+        # Firmware tracking (``firmware``): None when off. ``_last_gateways`` is the last
+        # ``bridge/gateways`` payload sent, so the main loop republishes it only on a change.
+        self.firmware: FirmwareTracker | None = None
+        self._last_gateways: str | None = None
 
     @property
     def base_topic(self) -> str:
@@ -436,6 +447,25 @@ class StandaloneDanfoss2MqttDaemon:
             retain=True,
         )
 
+    def publish_gateways(self, devices: list[DanfossDevice] | None = None) -> None:
+        """Publish ``bridge/gateways`` (retained) when firmware tracking is on and it changed.
+
+        Built from the firmware memory and the fleet's gateways (name, online): the main poll
+        refreshes ``online`` every cycle with no extra request.
+        """
+        if self.firmware is None:
+            return
+        fleet = list(self._devices.values()) if devices is None else devices
+        payload = json.dumps(self.firmware.gateways_payload(fleet), sort_keys=True)
+        if payload == self._last_gateways:
+            return
+        self._transport.publish(f"{self._base}/bridge/gateways", payload, retain=True)
+        self._last_gateways = payload  # only once sent, so a failed publish is retried
+
+    def publish_event(self, event: dict[str, Any]) -> None:
+        """Publish one ``bridge/event`` (NOT retained: an event, not a state)."""
+        self._transport.publish(f"{self._base}/bridge/event", json.dumps(event), retain=False)
+
     def start(self) -> None:
         """Announce bridge online and subscribe to ``+/set`` and ``bridge/request/+``."""
         self._transport.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
@@ -496,7 +526,10 @@ class StandaloneDanfoss2MqttDaemon:
             if dev.node_id:
                 self._by_node[dev.node_id] = dev
             if dev.is_head or dev.is_sensor or dev.is_relay:
-                desc = encode_z2m_descriptor(dev)
+                build_id = self.firmware.software_build_id(dev.id) if self.firmware else None
+                desc = encode_z2m_descriptor(
+                    replace(dev, software_build_id=build_id) if build_id else dev
+                )
                 desc["friendly_name"] = self._friendly_of[dev.id]
                 if dev.is_head:
                     desc.setdefault("danfoss", {})["set_keys"] = self.set_keys_for(dev)
@@ -1624,6 +1657,34 @@ async def async_run_bridge(
             )
         )
 
+    firmware_task: asyncio.Task[None] | None = None
+    if config.firmware_interval > 0:
+        tracker = FirmwareTracker.load(config.state_dir)
+        daemon.firmware = tracker
+        if config.state_dir is None:
+            _LOGGER.warning(
+                "firmware tracking: no state directory, versions are not kept across restarts"
+            )
+
+        def _save_firmware() -> None:
+            if config.state_dir is not None and not tracker.save(config.state_dir):
+                _LOGGER.warning("firmware tracking: could not store the versions seen")
+
+        firmware_task = asyncio.create_task(
+            async_run_firmware(
+                client,
+                fleet,
+                tracker,
+                publish_gateways=daemon.publish_gateways,
+                publish_event=daemon.publish_event,
+                save=_save_firmware,
+                stop=stop,
+                interval=config.firmware_interval,
+            )
+        )
+    else:
+        _LOGGER.info("firmware tracking off (firmware_interval = 0)")
+
     saved: tuple[str | None, str | None] | None = None
     try:
         while not stop.is_set():
@@ -1652,6 +1713,7 @@ async def async_run_bridge(
                     head_sensors=head_sensors,
                     device_rooms=dev_room_map,
                 )
+                daemon.publish_gateways(devices)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("danfoss2mqtt: poll cycle failed")
 
@@ -1671,6 +1733,10 @@ async def async_run_bridge(
             for task in done:
                 task.result()
     finally:
+        if firmware_task is not None:
+            firmware_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await firmware_task
         if audit_task is not None:
             audit_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1846,6 +1912,14 @@ def load_bridge_config(
                 DEFAULT_AUDIT_INTERVAL,
             )
         ),
+        firmware_interval=int(
+            _pick(
+                "firmware_interval",
+                "firmware_interval",
+                "DANFOSS_FIRMWARE_INTERVAL",
+                DEFAULT_FIRMWARE_INTERVAL,
+            )
+        ),
     )
 
 
@@ -1942,6 +2016,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=f"Seconds between two head reads (default: {DEFAULT_AUDIT_INTERVAL}, min 60)",
+    )
+    parser.add_argument(
+        "--firmware-interval",
+        dest="firmware_interval",
+        type=int,
+        default=None,
+        help=f"Seconds between two firmware reads of the gateways (default: "
+        f"{DEFAULT_FIRMWARE_INTERVAL}, min 3600; 0 = off). Read only",
     )
     parser.add_argument(
         "--dry-run",

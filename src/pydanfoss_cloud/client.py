@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime
+from typing import Any
 
 from . import schedule
 from ._tuya.http import ENDPOINTS, TuyaApiError, TuyaHttpClient, login
@@ -250,6 +251,28 @@ class CloudClient:
         """
         r = await self._request(MSG_LIST_API, MSG_LIST_VERSION, None)
         return parse_messages(r)
+
+    # --- Firmware reads (read only, firmware tracking B1; parsing in ``firmware``) ---------------
+    # Routes as the MCP connector reads them (validated on real hardware, 2026-11-15 / 12-21).
+    # None of them can start an update; the RSSI route is deliberately absent (placeholder value).
+
+    async def async_firmware_modules(self, dev_id: str) -> Any:
+        """Modules of a device and their versions (``m.thing.firmware.upgrade.info.get`` v1.0):
+        ``[{type, typeDesc, currentVersion, upgradeStatus, firmwareKey}]``, raw."""
+        return await self._request("m.thing.firmware.upgrade.info.get", "1.0", {"devId": dev_id})
+
+    async def async_firmware_updates(self, dev_id: str) -> Any:
+        """Updates the cloud offers for a device (``m.thing.device.product.check.for.updates``
+        v1.0), raw: ``[]`` when none. On a head it always holds a "Product Version" entry, which
+        is the current version, not an update (``firmware.is_product_version``)."""
+        return await self._request(
+            "m.thing.device.product.check.for.updates", "1.0", {"devId": dev_id}
+        )
+
+    async def async_sub_devices(self, gateway_id: str) -> Any:
+        """Sub-devices of a gateway (``smartlife.m.device.sub.list`` v1.0, ``meshId`` = the
+        gateway's devId), raw; each carries its ZigBee version in ``moduleMap.zigbee.verSw``."""
+        return await self._request("smartlife.m.device.sub.list", "1.0", {"meshId": gateway_id})
 
     async def async_list_devices(self) -> list[DanfossDevice]:
         """All heads (and other sub-devices) of the account's homes, decoded.
