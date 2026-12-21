@@ -49,7 +49,9 @@ REASON_ANTI_FLAP = "anti_flap"
 REASON_RATE_LIMITED = "rate_limited"
 
 # Alarm names (``status()["alarms"]``), numbered as in the design §5.4.
-ALARM_RELAY_UNAVAILABLE = "relay_unavailable"  # 1
+ALARM_RELAY_UNAVAILABLE = "relay_unavailable"  # 1 (not listed, or offline)
+# Listed and online but no state known (never reported since the start: see ``retain``).
+ALARM_RELAY_STATE_UNKNOWN = "relay_state_unknown"
 ALARM_NOT_FOLLOWING = "not_following"  # 2
 ALARM_OFF_WITH_DEMAND = "off_with_demand"  # 3
 ALARM_ON_WITHOUT_DEMAND = "on_without_demand"  # 4
@@ -147,6 +149,7 @@ class RelayDriver:
         self.settings = settings or DriveSettings()
         self._commanded: bool | None = None
         self._last_switch_at: float | None = None
+        self._started_at: float | None = None
         self._switch_times: list[float] = []
         self._pending: _Pending | None = None
         self._last_send_at: float | None = None
@@ -156,6 +159,7 @@ class RelayDriver:
         self._last_source_online: bool | None = None
         self._alarms: dict[str, float] = {}
         self._unavailable_since: float | None = None
+        self._state_unknown_since: float | None = None
         self._off_demand_since: float | None = None
         self._on_idle_since: float | None = None
         self._history: list[dict[str, Any]] = []
@@ -251,21 +255,24 @@ class RelayDriver:
             else:
                 target, reason = None, REASON_WAITING
 
-        # 4. Anti-flap: only a switch away from the safe state waits.
+        # 4. Anti-flap: only a switch away from the safe state waits. Before the first command
+        # (after a start) the relay's reported state is the reference, and the start counts as the
+        # last switch: a restart never lets an OFF through sooner than ``min_switch_interval_s``.
+        if self._started_at is None:
+            self._started_at = now
         self._switch_times = [t for t in self._switch_times if now - t < 3600.0]
+        current = self._commanded if self._commanded is not None else reported
+        last_switch = self._last_switch_at if self._last_switch_at is not None else self._started_at
         if (
             target is not None
-            and self._commanded is not None
-            and target != self._commanded
+            and current is not None
+            and target != current
             and target != s.fail_state
         ):
-            if (
-                self._last_switch_at is not None
-                and now - self._last_switch_at < s.min_switch_interval_s
-            ):
-                target, reason = self._commanded, REASON_ANTI_FLAP
+            if now - last_switch < s.min_switch_interval_s:
+                target, reason = current, REASON_ANTI_FLAP
             elif len(self._switch_times) >= s.max_switches_per_hour:
-                target, reason = self._commanded, REASON_RATE_LIMITED
+                target, reason = current, REASON_RATE_LIMITED
                 self._alarms.setdefault(ALARM_RATE_LIMITED, now)
         if reason != REASON_RATE_LIMITED and len(self._switch_times) < s.max_switches_per_hour:
             self._alarms.pop(ALARM_RATE_LIMITED, None)
@@ -304,7 +311,14 @@ class RelayDriver:
         self._timer_alarm(
             "_unavailable_since",
             ALARM_RELAY_UNAVAILABLE,
-            not present or available is False or reported is None,
+            not present or available is False,
+            now,
+            s.unavailable_alarm_s,
+        )
+        self._timer_alarm(
+            "_state_unknown_since",
+            ALARM_RELAY_STATE_UNKNOWN,
+            present and available is not False and reported is None,
             now,
             s.unavailable_alarm_s,
         )

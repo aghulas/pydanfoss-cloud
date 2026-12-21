@@ -296,6 +296,8 @@ class RoomCoordinator:
         self._relay_drive = relay_drive
         self._relays_last_publish: float | None = None
         self._relays_last_key: str | None = None
+        # Monotonic time of the last tick: after a reconnection, readings older than it are dropped.
+        self._last_tick_mono: float | None = None
         armed_relays = [c.device for c in relays_z2m if c.drive]
         if relay_drive and not armed_relays:
             raise ValueError("relay_drive is on but no relay of relays_z2m has drive: true")
@@ -456,6 +458,7 @@ class RoomCoordinator:
 
         self._tick_relay_shadow(mono, wall)
         self._tick_relays_z2m(mono, wall)
+        self._last_tick_mono = mono
 
         return {
             "telemetry_writes": len(telemetry_writes),
@@ -778,7 +781,7 @@ class RoomCoordinator:
         if self._z2m_relays is not None:
             # Messages may have been lost meanwhile: inputs are unknown until reported again, and
             # an armed relay gets its commanded state again (design §5.3).
-            self._z2m_relays.invalidate_inputs()
+            self._z2m_relays.invalidate_inputs(before=self._last_tick_mono)
             for driver in self._drivers.values():
                 driver.request_resend()
             self._relays_last_publish = None

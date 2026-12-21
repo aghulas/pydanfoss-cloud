@@ -423,6 +423,45 @@ def test_broker_reconnect_invalidates_inputs_and_resends() -> None:
     assert _bridge_relays(tx)["relays"]["Relay Z"]["drive"]["last_result"] == "confirmed"
 
 
+def test_reconnect_keeps_a_retained_state_redelivered_before_the_tick() -> None:
+    tx = FakeTransport()
+    clock = {"t": 0.0}
+    coord = RoomCoordinator(
+        tx,
+        _store(),
+        tick_interval_s=0,
+        monotonic_fn=lambda: clock["t"],
+        relays_z2m=(Z2mRelayConfig("Relay Z", ("room_a", "room_b")),),
+    )
+    coord.start()
+    _feed_z2m(tx, "OFF", {})
+    coord.tick(now=0)
+    # Broker outage; on reconnection the broker redelivers the relay's retained state (and the
+    # heads report), then the next tick notices the reconnection.
+    tx.connected = False
+    coord.tick(now=15)
+    tx.connected = True
+    clock["t"] = 20.0
+    tx.inject("zigbee2mqtt/Relay Z", {"state": "ON"})
+    for name in ("Head 1", "Head 2", "Head 3"):
+        tx.inject(f"zigbee2mqtt/{name}", {"heat_required": False})
+    coord.tick(now=30)
+    relay = _bridge_relays(tx)["relays"]["Relay Z"]
+    assert relay["reported"] == "ON"  # kept: received after the last tick before the outage
+    assert relay["wanted"]["baseline"] is False
+
+
+def test_relay_never_reported_after_start_shows_state_unknown() -> None:
+    tx, coord = _coordinator()
+    coord.start()
+    _feed_z2m(tx, None, {})  # Zigbee2MQTT does not retain the relay's state: nothing comes
+    coord.tick(now=0)
+    coord.tick(now=700)
+    drive = _bridge_relays(tx)["relays"]["Relay Z"]["drive"]
+    assert drive["reported"] is None
+    assert drive["alarms"] == ["relay_state_unknown"]
+
+
 def test_rooms_on_another_prefix_do_not_count() -> None:
     tx = FakeTransport()
     store = RoomStore()

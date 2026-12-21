@@ -21,6 +21,7 @@ from pydanfoss_cloud.relay_drive import (
     ALARM_OFF_WITH_DEMAND,
     ALARM_ON_WITHOUT_DEMAND,
     ALARM_RATE_LIMITED,
+    ALARM_RELAY_STATE_UNKNOWN,
     ALARM_RELAY_UNAVAILABLE,
     ALARM_SOURCE_OFFLINE,
     DriveSettings,
@@ -143,10 +144,11 @@ def test_unknown_at_start_waits_then_fails_safe() -> None:
 def test_fail_state_off_is_respected_and_then_off_is_the_unguarded_direction() -> None:
     r = Relay(fail_state=OFF, min_switch_interval_s=300)
     r.step(0, OFF)
-    r.step(10, ON)
-    assert r.step(20, OFF) == [OFF]  # towards OFF, the configured safe state: not held
-    assert r.step(30, None) == []
-    r.step(30 + 1800, None)  # fail state OFF == commanded: no switch (keep-alive only)
+    assert r.step(10, ON) == []  # away from OFF, the configured safe state: held after the start
+    assert r.step(300, ON) == [ON]
+    assert r.step(310, OFF) == [OFF]  # towards OFF: not held
+    assert r.step(320, None) == []
+    r.step(320 + 1800, None)  # fail state OFF == commanded: no switch (keep-alive only)
     assert r.state is OFF and r.status["reason"] == "fail_safe"
     assert r.status["switches_last_hour"] == 2
 
@@ -235,6 +237,28 @@ def test_condition_alarms() -> None:
     r.step(9200, OFF)
     r.step(9800, OFF)
     assert ALARM_RELAY_UNAVAILABLE in r.status["alarms"]
+
+
+def test_restart_never_lets_off_through_sooner_than_the_minimal_delay() -> None:
+    r = Relay(min_switch_interval_s=300)
+    r.state = ON  # the relay was ON before the coordinator (re)started
+    assert r.step(0, OFF) == [ON]  # held at its reported state, which is re-asserted
+    assert r.status["reason"] == "anti_flap"
+    r.step(10, OFF)
+    assert r.state is ON
+    assert r.step(300, OFF) == [OFF]
+
+
+def test_state_never_reported_is_its_own_alarm_not_unavailability() -> None:
+    r = Relay(armed=False)
+    r.state = None
+    r.step(0, None)
+    r.step(600, None)
+    assert ALARM_RELAY_STATE_UNKNOWN in r.status["alarms"]
+    assert ALARM_RELAY_UNAVAILABLE not in r.status["alarms"]
+    r.state = OFF
+    r.step(615, None)
+    assert ALARM_RELAY_STATE_UNKNOWN not in r.status["alarms"]
 
 
 def test_settings_validation_and_fail_state_parsing() -> None:

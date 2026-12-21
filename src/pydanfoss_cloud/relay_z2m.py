@@ -336,15 +336,19 @@ class Z2mRelayShadow(RelayShadow):
                 return cfg
         return None
 
-    def invalidate_inputs(self) -> None:
+    def invalidate_inputs(self, before: float | None = None) -> None:
         """Forget what may have changed unseen (after a broker reconnection).
 
         Messages published while the coordinator was disconnected are lost (Zigbee2MQTT does not
-        retain device states by default). Every head's reading becomes unknown until its next
-        message, and so does the relay's state. The decision is then unknown, never "no demand".
+        retain device states by default). Every reading older than ``before`` (monotonic; all of
+        them when None) becomes unknown until its next message, the relay's state included. A
+        reading received since ``before`` (a retained message redelivered on reconnection) is
+        kept. The decision is then unknown, never "no demand".
         """
         with self._lock:
             for item in self._devices.values():
+                if before is not None and item.seen_at is not None and item.seen_at >= before:
+                    continue
                 item.seen_at = None
                 if item.dev.is_relay:
                     item.dev.relay_on = None
