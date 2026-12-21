@@ -168,6 +168,29 @@ def test_holiday_lifecycle_as_seen_on_real_heads() -> None:
     assert hs.compare_entry(_entry(_flat(21.0), source=1)).status == hs.VERDICT_DIFFERS
 
 
+def test_home_holiday_record_wins_over_the_device_label() -> None:
+    ended = {"active": False, "temperature": 5.0}
+    # Holiday over, device record still labelled "holiday", head left on the flat week: a drift.
+    v = hs.compare_entry(_entry(_flat(5.0), mode="holiday", source=1, current=5.0), ended)
+    assert v.status == hs.VERDICT_DIFFERS
+    assert v.reason == "holiday ended, head still on holiday week"
+    # Same, back on its real week: a match, the stale label is ignored.
+    assert hs.compare_entry(_entry(mode="holiday"), ended).status == hs.VERDICT_MATCH
+    # Stale label and no usable cloud week: unknown, never "holiday".
+    bare = _entry(_flat(5.0), mode="holiday")
+    bare["cloud"]["comfort"] = None
+    assert hs.compare_entry(bare, ended).status == hs.VERDICT_UNKNOWN
+    # Home holiday active, device still at_home, head on the flat week: kept.
+    active = {"active": True, "temperature": 5.0}
+    assert hs.compare_entry(_entry(_flat(5.0)), active).status == hs.VERDICT_HOLIDAY
+    # No home record (older bridge), or one whose state is unknown: the label decides.
+    assert hs.compare_entry(_entry(_flat(5.0), mode="holiday")).status == hs.VERDICT_HOLIDAY
+    unknown = {"active": None, "temperature": 5.0}
+    assert hs.compare_entry(_entry(mode="holiday"), unknown).status == (
+        hs.VERDICT_HOLIDAY_NOT_APPLIED
+    )
+
+
 def test_skipped_and_unknown() -> None:
     assert hs.compare_entry(_entry(mode="manual")).status == hs.VERDICT_SKIPPED
     assert hs.compare_entry({"status": "unreadable"}).status == hs.VERDICT_UNKNOWN

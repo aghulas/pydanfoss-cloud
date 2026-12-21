@@ -208,13 +208,21 @@ def compare_entry(entry: Any, home_holiday: dict[str, Any] | None = None) -> Ver
 
     - ``unknown``: the head was not read (``unreadable``), a day is missing, or the cloud side
       lacks what the comparison needs. Never a guess: the caller neither raises nor clears.
-    - Holiday: when the head's cloud mode is ``holiday``/``holiday_sat``, the head is held to the
-      holiday, not to its week: ``holiday`` if it keeps it (an override 0x0030 = externally at the
-      holiday setpoint, or a week never above it — the flat week the gateway pushes), else
-      ``holiday_not_applied``. When only the home's holiday (``home_holiday``, ``bridge/holidays``:
-      per home, the rooms it covers are not known) is running, a head that keeps it is ``holiday``
-      and any other head is compared with its week as usual, so a room outside the holiday is not
-      flagged.
+    - Holiday. The home's vacation plan (``home_holiday``, from ``bridge/holidays``) is the real
+      lever. The device's DP 2 ``holiday`` is only a label (R5), and a device record can stay
+      frozen for days. So a **known** home record (``active`` a bool) wins over the label:
+      - Home holiday active, label ``holiday``/``holiday_sat``: the head is held to the holiday, not
+        to its week. It is ``holiday`` if it keeps it: an override 0x0030 = externally at the
+        holiday setpoint, or a week never above it (the flat week the gateway pushes). Otherwise
+        it is ``holiday_not_applied``.
+      - Home holiday active, any other label: a head that keeps it is ``holiday``. Any other head
+        is compared with its week as usual. The rooms a holiday covers are not known, so a room
+        left out of it is not flagged.
+      - Home holiday known ended: the label is ignored. The head is compared with the cloud's week
+        (comfort/setback), and a head still on a holiday-like week is ``differs`` ("holiday
+        ended, head still on holiday week"). With no usable cloud week: ``unknown``, never
+        ``holiday``.
+      - No home record known (older bridge): the label alone decides, as in the first case.
     - Schedule modes (``at_home`` / ``leaving_home``): per day, the head's setpoint segments
       against the cloud's slots at the cloud's comfort/setback (``match`` / ``differs``). The
       setpoints are compared, not just the slots: a flat 21 °C day has no slot and still differs
@@ -244,7 +252,10 @@ def compare_entry(entry: Any, home_holiday: dict[str, Any] | None = None) -> Ver
     holiday_temp = _num(cloud.get("holiday_setpoint"))
     if holiday_temp is None and home_holiday:
         holiday_temp = _num(home_holiday.get("temperature"))
-    if mode in HOLIDAY_MODES:
+    home_active = home_holiday.get("active") if home_holiday else None
+    home_known = isinstance(home_active, bool)
+    ended = home_known and not home_active
+    if mode in HOLIDAY_MODES and not ended:
         if holiday_temp is None:
             return _preheat(Verdict(VERDICT_UNKNOWN, "holiday setpoint unknown"), head, cloud)
         status = (
@@ -256,16 +267,11 @@ def compare_entry(entry: Any, home_holiday: dict[str, Any] | None = None) -> Ver
         if status == VERDICT_HOLIDAY_NOT_APPLIED:
             v.head = {d: describe(week[d]) for d in DAYS}
         return _preheat(v, head, cloud)
-    if (
-        home_holiday
-        and home_holiday.get("active") is True
-        and holiday_temp is not None
-        and _holiday_kept(week, head, holiday_temp)
-    ):
+    if home_active is True and holiday_temp is not None and _holiday_kept(week, head, holiday_temp):
         return _preheat(
             Verdict(VERDICT_HOLIDAY, f"home holiday at {holiday_temp:g} °C"), head, cloud
         )
-    if mode not in SCHEDULE_MODES:
+    if mode not in SCHEDULE_MODES and not (ended and mode in HOLIDAY_MODES):
         return _preheat(Verdict(VERDICT_SKIPPED, f"cloud mode {mode}"), head, cloud)
 
     comfort, setback = _num(cloud.get("comfort")), _num(cloud.get("setback"))
@@ -286,6 +292,12 @@ def compare_entry(entry: Any, home_holiday: dict[str, Any] | None = None) -> Ver
             v.cloud[d] = describe(expected)
     if v.days:
         v.status = VERDICT_DIFFERS
+        if (
+            ended
+            and holiday_temp is not None
+            and max(c for segs in week.values() for _, c in segs) <= holiday_temp + TOLERANCE
+        ):
+            v.reason = "holiday ended, head still on holiday week"
         v.reason = v.reason or "schedule differs"
     return _preheat(v, head, cloud)
 
