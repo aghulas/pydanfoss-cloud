@@ -85,6 +85,7 @@ from .write_job import (
     HEAD_APPLIED,
     HEAD_MISMATCH,
     HEAD_UNREACHABLE,
+    ROOM_SETTING_KEYS,
     Z2M_SCHEDULE_DAY_NAMES,
     HeadWriteResult,
     HolidayValidationError,
@@ -129,6 +130,8 @@ _SCHEDULE_RESTORE_ACTIONS = frozenset({"room/restore-schedule", "restore_schedul
 _COMFORT_SETBACK_ACTIONS = frozenset({"room/set-comfort-setback", "room/set-setpoints"})
 _MODE_ACTION = "room/set-mode"
 _SETTINGS_ACTION = "room/set-settings"
+# Response topic of the one-off job that sends a new room's settings (site defaults) to its heads.
+_APPLY_DEFAULTS_ACTION = "room/apply-defaults"
 
 DEFAULT_SETPOINT_TIMEOUT_S = 30.0
 DEFAULT_SETPOINT_RETRIES = 2
@@ -175,6 +178,29 @@ def _extract_room_ids(payload: Mapping[str, Any]) -> list[str]:
     return [_extract_room_id(payload)]
 
 
+def validate_default_room_settings(value: Any) -> dict[str, Any]:
+    """Validate the site's ``default_room_settings`` template (empty = no template).
+
+    Same keys and rules as ``room/set-settings`` (:data:`~.write_job.ROOM_SETTING_KEYS`). Raises
+    :class:`ValueError` with a clear message, so a bad option stops the coordinator at start.
+    """
+    if value in (None, "", {}):
+        return {}
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as err:
+            raise ValueError(f"default_room_settings: invalid JSON: {err}") from err
+    if not isinstance(value, Mapping):
+        raise ValueError("default_room_settings must be an object")
+    if not value:
+        return {}
+    try:
+        return validate_room_settings(value, [])
+    except SettingsValidationError as err:
+        raise ValueError(f"default_room_settings: {err}") from err
+
+
 class _RequestClosed(RoomStoreError):
     """A request refused because its feature gate is closed (answered with ``status: closed``)."""
 
@@ -213,6 +239,7 @@ class RoomCoordinator:
         heat_demand_valid_s: int = DEFAULT_HEAT_DEMAND_VALID_S,
         armed_rooms: tuple[str, ...] = (),
         allow_runtime_arming: bool = False,
+        default_room_settings: Mapping[str, Any] | None = None,
         setpoint_timeout_s: float = DEFAULT_SETPOINT_TIMEOUT_S,
         setpoint_retries: int = DEFAULT_SETPOINT_RETRIES,
         feed_external_sensor: bool = False,
@@ -251,6 +278,8 @@ class RoomCoordinator:
         # Runtime arming (``room/arm``), CLOSED BY DEFAULT: when off, rooms armed at run time and
         # persisted in the store are ignored, so turning the option off closes them all again.
         self._allow_runtime_arming = allow_runtime_arming
+        # Site template merged into a new room's ``desired`` at ``room/create`` (empty = none).
+        self._default_room_settings = validate_default_room_settings(default_room_settings)
         self._setpoint_timeout_s = setpoint_timeout_s
         self._setpoint_retries = setpoint_retries
 
@@ -420,6 +449,7 @@ class RoomCoordinator:
         reconcile_writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
         window_writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
 
+        pending_settings: list[tuple[CoordinatorRoom, list[DanfossDevice]]] = []
         with self._lock:
             if self._enable_holidays:
                 self._reconcile_holidays(wall)
@@ -428,6 +458,16 @@ class RoomCoordinator:
                 if room.room_id not in self._armed_rooms:
                     continue
                 members = self._members_of(room.members)
+                if (
+                    room.settings_pending
+                    and room.members
+                    and len(members) == len(room.members)
+                    and all(dev.online for dev in members)
+                ):
+                    # Sent once: the flag is cleared before the job, drift is left to Stage 5.
+                    pending_settings.append(
+                        (self._store.set_settings_pending(room.room_id, False), members)
+                    )
                 sensor = self._fleet.get(normalize_address(room.sensor)) if room.sensor else None
 
                 if self._feed_external_sensor or self._feed_load_mean:
@@ -447,6 +487,9 @@ class RoomCoordinator:
                     )
                 if self._propagate_window_open:
                     window_writes.extend(self._windows.evaluate_room(room, members, now=mono))
+
+        for room, members in pending_settings:
+            self._start_pending_settings_job(room, members)
 
         all_writes = telemetry_writes + reconcile_writes + window_writes
         if self._max_writes_per_tick > 0:
@@ -739,6 +782,7 @@ class RoomCoordinator:
                 armed_source = self._armed_source(room.room_id)
                 view["armed"] = armed_source is not None
                 view["armed_source"] = armed_source
+                view["settings_pending"] = room.settings_pending
                 views.append(view)
                 heat_members[room.room_id] = members
                 names[room.room_id] = room.name
@@ -1593,6 +1637,7 @@ class RoomCoordinator:
         present: list[DanfossDevice],
         absent: list[str],
         transaction: Any,
+        action: str = _SETTINGS_ACTION,
     ) -> None:
         in_schedule_mode = str(room.desired.get("mode") or "schedule").strip().lower() == "schedule"
 
@@ -1678,8 +1723,32 @@ class RoomCoordinator:
             "settings": cleaned,
             "heads": [h.to_dict() for h in heads],
         }
-        self._respond(_SETTINGS_ACTION, reply, transaction)
+        self._respond(action, reply, transaction)
         self.republish()
+
+    def _start_pending_settings_job(
+        self, room: CoordinatorRoom, members: list[DanfossDevice]
+    ) -> None:
+        """Send a new room's stored settings (site defaults) to its heads, once (§5.8 path)."""
+        cleaned = {k: v for k, v in room.desired.items() if k in ROOM_SETTING_KEYS}
+        if not cleaned:
+            return
+        _LOGGER.info(
+            "room coordinator: room %s armed and online, sending its settings %s",
+            room.room_id,
+            sorted(cleaned),
+        )
+        self._capture_baselines(members)
+        self._spawn_job(
+            f"apply-defaults-{room.room_id}",
+            self._run_settings_job,
+            room,
+            cleaned,
+            members,
+            [],
+            None,
+            _APPLY_DEFAULTS_ACTION,
+        )
 
     # --- Stage 7: holidays ---------------------------------------------------------------------
 
@@ -1824,6 +1893,7 @@ class RoomCoordinator:
             return {"refreshed": True}
         with self._lock:
             if action == "room/create":
+                settings = self._room_create_settings(payload)
                 room = self._store.create(
                     name=str(payload.get("name") or ""),
                     prefix=str(payload.get("prefix") or self._source),
@@ -1831,8 +1901,10 @@ class RoomCoordinator:
                     sensor=payload.get("sensor"),
                     home_id=payload.get("home_id"),
                     room_id=payload.get("room_id"),
+                    desired=settings,
+                    settings_pending=bool(settings),
                 )
-                return {"room": room.to_dict()}
+                return {"room": room.to_dict(), "settings": settings}
             if action == "room/rename":
                 room = self._store.rename(_extract_room_id(payload), str(payload.get("name") or ""))
                 return {"room": room.to_dict()}
@@ -1862,6 +1934,28 @@ class RoomCoordinator:
             if action == "holiday/cancel":
                 return self._apply_holiday_cancel(payload)
         raise RoomStoreError(f"unsupported request {action!r}")
+
+    def _room_create_settings(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Site defaults (unless ``apply_defaults`` is false) overridden by ``settings``.
+
+        Validated before the room is created: a bad override creates nothing. No head is written
+        here; the settings are sent once the room is armed and its members online.
+        """
+        apply_defaults = payload.get("apply_defaults", True)
+        if not isinstance(apply_defaults, bool):
+            raise RoomStoreError("apply_defaults must be a boolean")
+        overrides = payload.get("settings")
+        if overrides is None:
+            overrides = {}
+        if not isinstance(overrides, Mapping):
+            raise RoomStoreError("settings must be an object")
+        merged = {**(self._default_room_settings if apply_defaults else {}), **overrides}
+        if not merged:
+            return {}
+        try:
+            return validate_room_settings(merged, [])
+        except SettingsValidationError as err:
+            raise RoomStoreError(f"invalid room settings: {err}") from err
 
     def _check_runtime_arming_allowed(self, action: str) -> None:
         if not self._allow_runtime_arming:
@@ -2006,6 +2100,8 @@ class CoordinatorConfig:
     # ``room/arm`` / ``room/disarm`` at run time, CLOSED BY DEFAULT; ``armed_rooms`` stays the
     # initial set and is never disarmed by a request.
     allow_runtime_arming: bool = False
+    # Site template of room settings merged at ``room/create`` (empty: no template).
+    default_room_settings: dict[str, Any] = field(default_factory=dict)
     setpoint_timeout_s: float = DEFAULT_SETPOINT_TIMEOUT_S
     setpoint_retries: int = DEFAULT_SETPOINT_RETRIES
     # Stages 3–7 feature gates, all CLOSED BY DEFAULT.
@@ -2092,6 +2188,14 @@ def load_coordinator_config(
                 "allow_runtime_arming",
                 "DANFOSS_ALLOW_RUNTIME_ARMING",
                 False,
+            )
+        ),
+        default_room_settings=validate_default_room_settings(
+            _pick(
+                "default_room_settings",
+                "default_room_settings",
+                "DANFOSS_DEFAULT_ROOM_SETTINGS",
+                None,
             )
         ),
         setpoint_timeout_s=float(
@@ -2238,6 +2342,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="accept room/arm and room/disarm requests (closed by default)",
     )
+    parser.add_argument(
+        "--default-room-settings",
+        dest="default_room_settings",
+        default=None,
+        metavar="JSON",
+        help="site template merged at room/create, e.g. '{\"max_setpoint\": 22}'",
+    )
     parser.add_argument("--setpoint-timeout-s", dest="setpoint_timeout_s", type=float, default=None)
     parser.add_argument("--setpoint-retries", dest="setpoint_retries", type=int, default=None)
     parser.add_argument(
@@ -2320,6 +2431,7 @@ def run_coordinator(
         heat_demand_valid_s=config.heat_demand_valid_s,
         armed_rooms=config.armed_rooms,
         allow_runtime_arming=config.allow_runtime_arming,
+        default_room_settings=config.default_room_settings,
         setpoint_timeout_s=config.setpoint_timeout_s,
         setpoint_retries=config.setpoint_retries,
         feed_external_sensor=config.feed_external_sensor,
@@ -2352,7 +2464,11 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for ``danfoss-room-coordinator``."""
     logging.basicConfig(level=logging.INFO)
     args = build_arg_parser().parse_args(argv)
-    config = load_coordinator_config(args)
+    try:
+        config = load_coordinator_config(args)
+    except ValueError as err:
+        _LOGGER.error("room coordinator: invalid configuration: %s", err)
+        return 2
     _LOGGER.info(
         "room coordinator: source %s -> base %s on %s:%d (store %s)",
         config.source_prefix,
