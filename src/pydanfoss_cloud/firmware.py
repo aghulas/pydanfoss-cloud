@@ -470,6 +470,16 @@ async def async_firmware_pass(
     return events
 
 
+def _guarded(what: str, func: Callable[..., None], *args: Any) -> bool:
+    """Run one of the loop's callbacks (publish, save); log a failure and carry on."""
+    try:
+        func(*args)
+    except Exception:  # noqa: BLE001 - a transport or disk error must not end the loop
+        _LOGGER.exception("firmware tracking: %s failed, carrying on", what)
+        return False
+    return True
+
+
 async def async_run_firmware(
     client: Any,
     fleet: list[Any],
@@ -527,7 +537,7 @@ async def async_run_firmware(
                         wake |= {s for s in fresh if s is not None}
                     else:
                         wake_all = True
-                save()
+                _guarded("saving the state", save)
         full = now >= next_full or wake_all
         if not (full or wake):
             continue
@@ -556,6 +566,6 @@ async def async_run_firmware(
                 event["from"],
                 event["to"],
             )
-            publish_event(event)
-        publish_gateways()
-        save()
+            _guarded("publishing bridge/event", publish_event, event)
+        _guarded("publishing bridge/gateways", publish_gateways)
+        _guarded("saving the state", save)

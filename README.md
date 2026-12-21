@@ -53,6 +53,18 @@ and publishes nothing. The comparison (`head_schedule.compare_entry`) runs in th
 Companion, which raises the repairs. Payload and rules: `docs/companion-contract.md` §3 in
 `aghulas/ha-danfoss-ally`.
 
+## Firmware tracking (`bridge/gateways`, `bridge/event`, read-only)
+
+On by default (`firmware_interval`, 43200 s = 12 h, never under 3600 s; `0` turns it off). One
+pass reads each **gateway** three times (module versions, update check, sub-device list), never one
+request per head; the message center is read every 30 min for firmware messages only, and a new
+one wakes the read of its gateway. Nothing can trigger or schedule an update: no `read.*`, no
+`remove`, no setting changed. The last versions are kept in the state directory
+(`firmware.json`, `0600`); the first start only seeds them. It publishes the retained
+`bridge/gateways` **on change only**, a non-retained `bridge/event` `firmware_changed` for each
+real version change, and the heads' ZigBee `software_build_id` in `bridge/devices`. Payloads:
+`docs/companion-contract.md` §2.1 and §3 in `aghulas/ha-danfoss-ally`.
+
 ## Room coordinator (`danfoss-room-coordinator`)
 
 A standalone, read-only aggregator for heads on a Zigbee2MQTT coordinator with no Danfoss gateway

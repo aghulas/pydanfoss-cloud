@@ -62,6 +62,16 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.13.0** — `firmware` (new) and `bridge_daemon`: read-only firmware tracking. Option
+  `firmware_interval` (s, 43200 by default, floor 3600, `0` = off; CLI `--firmware-interval`, env
+  `DANFOSS_FIRMWARE_INTERVAL`). Per gateway and per pass: `m.thing.firmware.upgrade.info.get`,
+  `m.thing.device.product.check.for.updates` and `smartlife.m.device.sub.list` (three reads,
+  never one per head); `smartlife.m.msg.list` every 30 min, firmware messages only, with a
+  high-water mark. New retained `bridge/gateways` (published on change only), non-retained
+  `bridge/event` `{"type": "firmware_changed", ...}` per real change, `software_build_id` and
+  `date_code` in `bridge/devices` (`z2m_contract` encodes and decodes them; `DanfossDevice`
+  gains `software_build_id`). State in `<state_dir>/firmware.json` (`0600`). A failing publish
+  or save is logged and the task carries on.
 - **0.12.1** — `room_coordinator`: publish on change. `bridge/rooms`, `bridge/holidays` and
   `bridge/heat_demand` are sent only when their serialized content changes (heat demand compared
   without `ts`, resent every third of `valid_for_s` so it never expires). Zigbee2MQTT state and

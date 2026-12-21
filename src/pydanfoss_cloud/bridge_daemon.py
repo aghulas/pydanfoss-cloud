@@ -459,8 +459,8 @@ class StandaloneDanfoss2MqttDaemon:
         payload = json.dumps(self.firmware.gateways_payload(fleet), sort_keys=True)
         if payload == self._last_gateways:
             return
-        self._last_gateways = payload
         self._transport.publish(f"{self._base}/bridge/gateways", payload, retain=True)
+        self._last_gateways = payload  # only once sent, so a failed publish is retried
 
     def publish_event(self, event: dict[str, Any]) -> None:
         """Publish one ``bridge/event`` (NOT retained: an event, not a state)."""

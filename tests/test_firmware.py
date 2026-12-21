@@ -16,6 +16,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
+
 from pydanfoss_cloud import firmware
 from pydanfoss_cloud.bridge_daemon import (
     BridgeConfig,
@@ -520,6 +522,57 @@ async def test_loop_reads_messages_first_then_wakes_on_a_new_firmware_message() 
     assert events[0]["source"] == "message_center"
 
 
+async def test_loop_survives_failing_publish_and_save(caplog) -> None:
+    """A transport or disk error in a callback is logged; the task keeps tracking."""
+    cloud = _FakeCloud()
+    cloud.messages = [_msg("seed", T0, GW1)]
+    clock = _Clock()
+    tracker = FirmwareTracker(clock=clock)
+    fleet = [_gateway(GW1), _head()]
+    attempts: dict[str, list[Any]] = {"event": [], "gateways": [], "save": []}
+
+    def _boom(kind: str) -> Any:
+        def _fail(*args: Any) -> None:
+            attempts[kind].append(args)
+            raise OSError(f"{kind} down")
+
+        return _fail
+
+    stop = asyncio.Event()
+    task = asyncio.create_task(
+        async_run_firmware(
+            cloud,
+            fleet,
+            tracker,
+            publish_gateways=_boom("gateways"),
+            publish_event=_boom("event"),
+            save=_boom("save"),
+            stop=stop,
+            interval=10,
+            message_interval=0.05,
+            start_delay=0,
+            spacing=0,
+        )
+    )
+    await _wait_for(lambda: bool(attempts["gateways"]))  # first pass done despite failures
+    clock.now = T0 + 600
+    cloud.modules[GW1] = MODULES_NEW
+    cloud.messages = [_msg("seed", T0, GW1), _msg("done", T0 + 500, GW1)]
+    await _wait_for(lambda: len(attempts["event"]) == 1)
+    # Still alive: a second wave is read and its event attempted too.
+    clock.now = T0 + 1200
+    cloud.modules[GW1] = [dict(MODULES_NEW[0], currentVersion="5.28.11"), MODULES_NEW[1]]
+    cloud.messages = [*cloud.messages, _msg("again", T0 + 1100, GW1)]
+    await _wait_for(lambda: len(attempts["event"]) == 2)
+    assert not task.done()
+    stop.set()
+    await task
+    assert [a[0]["to"] for a in attempts["event"]] == ["5.28.10", "5.28.11"]
+    assert len(attempts["gateways"]) >= 3 and attempts["save"]
+    assert "publishing bridge/event failed" in caplog.text
+    assert tracker.versions[GW1]["main"] == "5.28.11"
+
+
 async def test_loop_waits_for_gateways_and_tolerates_message_failures(monkeypatch) -> None:
     cloud = _FakeCloud()
     cloud.fail = {"messages"}
@@ -707,6 +760,68 @@ def test_daemon_descriptor_and_gateways_topic() -> None:
     daemon.publish_gateways([_gateway(online=False), _head()])
     payload, retained = transport.last("danfoss2mqtt/bridge/gateways")  # type: ignore[misc]
     assert retained and json.loads(payload)[GW1]["online"] is False
+
+
+def test_gateways_publish_retried_after_a_transport_failure() -> None:
+    transport = _MemTransport()
+    daemon = StandaloneDanfoss2MqttDaemon(transport)
+    tracker = FirmwareTracker(clock=_Clock())
+    tracker.apply_gateway(GW1, _read(MODULES_OLD, [_sub(HEAD1, "0.2.2")]))
+    daemon.firmware = tracker
+    fleet = [_gateway(), _head()]
+
+    def _down(topic: str, payload: str, *, retain: bool = False) -> None:
+        raise OSError("broker down")
+
+    daemon._transport.publish = _down  # type: ignore[method-assign]
+    with pytest.raises(OSError):
+        daemon.publish_gateways(fleet)
+    del daemon._transport.publish  # back to the recording method
+    daemon.publish_gateways(fleet)  # same payload, not marked as sent: published now
+    assert transport.last("danfoss2mqtt/bridge/gateways") is not None
+
+
+async def test_bridge_publishes_retained_gateways_only_on_change(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No #39 regression: many poll cycles, one firmware change -> few retained messages."""
+    monkeypatch.setattr(firmware, "START_DELAY_S", 0.0)
+    monkeypatch.setattr(firmware, "GATEWAY_SPACING_S", 0.0)
+    seeded = FirmwareTracker(clock=_Clock())
+    seeded.apply_gateway(GW1, _read(MODULES_OLD, [_sub(HEAD1, "0.2.2")]))
+    seeded.save(tmp_path)
+    fw = _FakeCloud()
+    fw.modules[GW1] = MODULES_NEW
+    fleet = [_gateway(GW1), _head()]
+    cloud = _bridge_cloud(fleet, fw)
+    transport = _MemTransport()
+    stop = asyncio.Event()
+    task = asyncio.create_task(
+        async_run_bridge(
+            BridgeConfig(poll_interval=0, state_dir=tmp_path),
+            transport=transport,  # type: ignore[arg-type]
+            client=cloud,  # type: ignore[arg-type]
+            stop_event=stop,
+        )
+    )
+    await _wait_for(lambda: transport.last("danfoss2mqtt/bridge/event") is not None)
+    request = transport.subs["danfoss2mqtt/bridge/request/+"]
+    for _ in range(5):  # five more full poll cycles, forced by bridge/request/refresh
+        polls = cloud.async_list_devices.await_count
+        request("danfoss2mqtt/bridge/request/refresh", "{}")
+        await _wait_for(lambda: cloud.async_list_devices.await_count > polls)  # noqa: B023
+    stop.set()
+    await task
+
+    def _sent(topic: str) -> list[tuple[str, bool]]:
+        return [(p, r) for t, p, r in transport.published if t == f"danfoss2mqtt/bridge/{topic}"]
+
+    gateways = _sent("gateways")
+    assert all(retained for _, retained in gateways)
+    assert len({p for p, _ in gateways}) == len(gateways)  # never the same payload twice
+    assert len(gateways) <= 2  # memory loaded, then the read after the change
+    events = _sent("event")
+    assert len(events) == 1 and events[0][1] is False  # one real change, one event
 
 
 async def test_bridge_firmware_off_makes_no_request(monkeypatch) -> None:
