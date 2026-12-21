@@ -1900,6 +1900,10 @@ class RoomCoordinator:
     ) -> None:
         """Send a new room's stored settings (site defaults) to its heads, once (§5.8 path)."""
         cleaned = {k: v for k, v in room.desired.items() if k in ROOM_SETTING_KEYS}
+        if room.schedule is None:
+            # ``preheat`` is a programming mode: sent now it would switch a freshly paired head to
+            # its factory schedule. It stays in ``desired``; the next set-schedule applies it.
+            cleaned.pop("preheat", None)
         if not cleaned:
             return
         _LOGGER.info(

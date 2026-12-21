@@ -267,3 +267,14 @@ def test_pending_flag_survives_a_restart(tmp_path: Path) -> None:
     reloaded = RoomStore(path).load()
     assert reloaded.get("r1").settings_pending is True
     assert reloaded.get("r1").desired == DEFAULTS
+
+
+def test_preheat_from_the_template_waits_for_a_schedule() -> None:
+    tx, coord, store = _start(defaults={"preheat": True, "max_setpoint": 22.0}, armed=("r1",))
+    _create(tx)
+    assert store.get("r1").desired["preheat"] is True
+    coord.tick()
+    _join(coord)
+    assert tx.sets()  # the bound is sent
+    assert not any("programming_operation_mode" in b for _t, b in tx.sets())
+    assert tx.response("room/apply-defaults")["settings"] == {"max_setpoint": 22.0}
