@@ -62,6 +62,20 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `room_coordinator` / `room_store`: arm and disarm a room **without restarting**
+  the add-on. New requests `<base>/bridge/request/room/arm` and `room/disarm`,
+  `{"room_id": ...}` or `{"room_ids": [...]}` (a batch is one request, all or nothing), with
+  `transaction` deduplication. Closed by default: option `allow_runtime_arming` (CLI
+  `--allow-runtime-arming`, env `DANFOSS_ALLOW_RUNTIME_ARMING`), `false` answers
+  `status: "closed"` and ignores armings already persisted. Effective armed set =
+  `armed_rooms` ∪ runtime armings; runtime armings are persisted in the room store
+  (`armed_rooms` key) and survive a restart; `room/delete` drops them. An unknown room is
+  refused; a room armed by the option cannot be disarmed by a request (change the option).
+  `bridge/rooms` gains `armed` and `armed_source` (`option` | `runtime` | `null`). Disarming
+  writes nothing to the heads (no clean-up: a held holiday setpoint, `window_open_external` or
+  `load_room_mean` stays as it is) and every later `/set` to that room is dropped, including
+  one from a job already running. Holidays: a room armed while its holiday is already active
+  joins it at the next tick; exit writes go only to rooms that entered the holiday.
 - **0.13.0** — `firmware` (new) and `bridge_daemon`: read-only firmware tracking. Option
   `firmware_interval` (s, 43200 by default, floor 3600, `0` = off; CLI `--firmware-interval`, env
   `DANFOSS_FIRMWARE_INTERVAL`). Per gateway and per pass: `m.thing.firmware.upgrade.info.get`,
