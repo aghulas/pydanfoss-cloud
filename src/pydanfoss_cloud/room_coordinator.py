@@ -9,6 +9,8 @@ own prefix** — never inside Zigbee2MQTT's namespace:
 - ``<base>/bridge/rooms`` (retained): the aggregated room objects + ``desired`` / ``drift`` (§5.1),
 - ``<base>/bridge/holidays`` (retained): coordinator-managed holiday entries (§5.4),
 - ``<base>/bridge/heat_demand`` (retained): rooms calling for heat (§5.7),
+- ``<base>/bridge/relay_shadow`` (retained): boiler relay shadow mode, read only
+  (:mod:`pydanfoss_cloud.relay_shadow`, ``docs/relay-shadow.md``),
 - ``<base>/bridge/request/<action>`` -> ``<base>/bridge/response/<action>``.
 
 **All write stages are closed by default** (§7, project rule):
@@ -41,6 +43,16 @@ from .bridge_daemon import (
     PahoMqttTransport,
 )
 from .decode import DanfossDevice
+from .relay_shadow import (
+    DEFAULT_INPUT_STALE_S,
+    DEFAULT_LAG_TOLERANCE_S,
+    DEFAULT_PUBLISH_INTERVAL_S,
+    DEFAULT_RELAY_SHADOW_SOURCE,
+    DEFAULT_RULES,
+    RelayRule,
+    RelayShadow,
+    parse_rules,
+)
 from .room_control import (
     RECONCILE_COOLDOWN_S,
     RECONCILE_MAX_ATTEMPTS,
@@ -168,6 +180,12 @@ class RoomCoordinator:
         sensor_silence_timeout_s: float = SENSOR_SILENCE_TIMEOUT_S,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
         max_writes_per_tick: int = 0,
+        relay_shadow: bool = True,
+        relay_shadow_source: str = DEFAULT_RELAY_SHADOW_SOURCE,
+        relay_shadow_rules: Sequence[RelayRule] = DEFAULT_RULES,
+        relay_shadow_input_stale_s: float = DEFAULT_INPUT_STALE_S,
+        relay_shadow_lag_tolerance_s: float = DEFAULT_LAG_TOLERANCE_S,
+        relay_shadow_publish_interval_s: float = DEFAULT_PUBLISH_INTERVAL_S,
         monotonic_fn: Callable[[], float] | None = None,
         wall_clock_fn: Callable[[], datetime] | None = None,
     ) -> None:
@@ -208,6 +226,25 @@ class RoomCoordinator:
         )
         self._windows = WindowPropagationTracker(max_duration_s=window_open_max_duration_s)
 
+        # Boiler relay SHADOW MODE (read only, on by default: it only reads the local broker). Its
+        # devices live in the shadow's own copy, never in ``_fleet``, so a cloud head or relay read
+        # here can never become the target of ``_publish_payload``. Its only output is
+        # ``<base>/bridge/relay_shadow``; it has no write path at all.
+        self._shadow: RelayShadow | None = None
+        self._shadow_source = relay_shadow_source.rstrip("/") or DEFAULT_RELAY_SHADOW_SOURCE
+        if relay_shadow:
+            if self._shadow_source == self._base:
+                raise ValueError("the relay shadow source must differ from the coordinator prefix")
+            self._shadow = RelayShadow(
+                source=self._shadow_source,
+                rules=relay_shadow_rules,
+                input_stale_s=relay_shadow_input_stale_s,
+                lag_tolerance_s=relay_shadow_lag_tolerance_s,
+            )
+        self._shadow_publish_interval_s = relay_shadow_publish_interval_s
+        self._shadow_last_publish: float | None = None
+        self._shadow_last_decisions: dict[str, Any] | None = None
+
         # normalized address -> reported device / friendly mapping / optional schedule_<day>
         self._fleet: dict[str, DanfossDevice] = {}
         self._friendly_to_addr: dict[str, str] = {}
@@ -234,6 +271,8 @@ class RoomCoordinator:
         self._stopping.clear()
         self._tx.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
         self._tx.subscribe(f"{self._source}/#", self._on_source_message)
+        if self._shadow is not None and self._shadow_source != self._source:
+            self._tx.subscribe(f"{self._shadow_source}/#", self._on_shadow_message)
         # ``#`` (not ``+``): room actions are two segments, e.g. ``bridge/request/room/create``.
         self._tx.subscribe(f"{self._base}/bridge/request/#", self._on_request)
         if self._enable_holidays:
@@ -333,11 +372,40 @@ class RoomCoordinator:
         if reconcile_writes or blocked_changed or holiday_changed:
             self.republish()
 
+        self._tick_relay_shadow(mono, wall)
+
         return {
             "telemetry_writes": len(telemetry_writes),
             "reconcile_writes": len(reconcile_writes),
             "window_writes": len(window_writes),
         }
+
+    # --- boiler relay shadow mode (read only) ---------------------------------------------------
+
+    def _on_shadow_message(self, topic: str, raw: str | bytes) -> None:
+        """Feed the relay shadow with a message of its bridge prefix. Reads only: never writes."""
+        prefix = f"{self._shadow_source}/"
+        if self._shadow is None or not topic.startswith(prefix):
+            return
+        self._shadow.ingest(topic[len(prefix) :], raw, self._now())
+
+    def _tick_relay_shadow(self, mono: float, wall: datetime) -> None:
+        """Advance the shadow and publish ``bridge/relay_shadow`` on a decision change or at the
+        publish interval. The coordinator's own topic is the shadow's ONLY output."""
+        if self._shadow is None:
+            return
+        payload = self._shadow.evaluate(mono, wall.timestamp())
+        decisions = RelayShadow.decisions(payload)
+        due = (
+            self._shadow_last_publish is None
+            or mono - self._shadow_last_publish >= self._shadow_publish_interval_s
+            or decisions != self._shadow_last_decisions
+        )
+        if not due:
+            return
+        self._shadow_last_publish = mono
+        self._shadow_last_decisions = decisions
+        self._tx.publish(f"{self._base}/bridge/relay_shadow", json.dumps(payload), retain=True)
 
     # --- source (Zigbee2MQTT) ingestion ---------------------------------------------------------
 
@@ -346,6 +414,8 @@ class RoomCoordinator:
         if not topic.startswith(prefix):
             return
         suffix = topic[len(prefix) :]
+        if self._shadow is not None and self._shadow_source == self._source:
+            self._shadow.ingest(suffix, raw, self._now())
         if suffix == "bridge/devices":
             self._ingest_devices(raw)
             return
@@ -1620,6 +1690,12 @@ class CoordinatorConfig:
     window_open_max_duration_s: float = WINDOW_OPEN_MAX_DURATION_S
     tick_interval_s: float = DEFAULT_TICK_INTERVAL_S
     max_writes_per_tick: int = 0
+    # Boiler relay shadow mode: read only (no write path), so ON by default.
+    relay_shadow: bool = True
+    relay_shadow_source: str = DEFAULT_RELAY_SHADOW_SOURCE
+    relay_shadow_variants: tuple[RelayRule, ...] = DEFAULT_RULES
+    relay_shadow_input_stale_s: float = DEFAULT_INPUT_STALE_S
+    relay_shadow_lag_tolerance_s: float = DEFAULT_LAG_TOLERANCE_S
 
 
 def _parse_bool(value: Any, default: bool = False) -> bool:
@@ -1750,6 +1826,41 @@ def load_coordinator_config(
         max_writes_per_tick=int(
             _pick("max_writes_per_tick", "max_writes_per_tick", "DANFOSS_MAX_WRITES_PER_TICK", 0)
         ),
+        relay_shadow=_parse_bool(
+            _pick("relay_shadow", "relay_shadow", "DANFOSS_RELAY_SHADOW", True), default=True
+        ),
+        relay_shadow_source=str(
+            _pick(
+                "relay_shadow_source",
+                "relay_shadow_source",
+                "DANFOSS_RELAY_SHADOW_SOURCE",
+                DEFAULT_RELAY_SHADOW_SOURCE,
+            )
+        ),
+        relay_shadow_variants=parse_rules(
+            _pick(
+                "relay_shadow_variants",
+                "relay_shadow_variants",
+                "DANFOSS_RELAY_SHADOW_VARIANTS",
+                None,
+            )
+        ),
+        relay_shadow_input_stale_s=float(
+            _pick(
+                "relay_shadow_input_stale_s",
+                "relay_shadow_input_stale_s",
+                "DANFOSS_RELAY_SHADOW_INPUT_STALE_S",
+                DEFAULT_INPUT_STALE_S,
+            )
+        ),
+        relay_shadow_lag_tolerance_s=float(
+            _pick(
+                "relay_shadow_lag_tolerance_s",
+                "relay_shadow_lag_tolerance_s",
+                "DANFOSS_RELAY_SHADOW_LAG_TOLERANCE_S",
+                DEFAULT_LAG_TOLERANCE_S,
+            )
+        ),
     )
 
 
@@ -1815,6 +1926,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--tick-interval-s", dest="tick_interval_s", type=float, default=None)
     parser.add_argument("--max-writes-per-tick", dest="max_writes_per_tick", type=int, default=None)
+    parser.add_argument(
+        "--no-relay-shadow",
+        dest="relay_shadow",
+        action="store_false",
+        default=None,
+        help="turn off the boiler relay shadow mode (read only, on by default)",
+    )
+    parser.add_argument("--relay-shadow-source", dest="relay_shadow_source", default=None)
+    parser.add_argument(
+        "--relay-shadow-input-stale-s", dest="relay_shadow_input_stale_s", type=float, default=None
+    )
+    parser.add_argument(
+        "--relay-shadow-lag-tolerance-s",
+        dest="relay_shadow_lag_tolerance_s",
+        type=float,
+        default=None,
+    )
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -1859,6 +1987,11 @@ def run_coordinator(
         window_open_max_duration_s=config.window_open_max_duration_s,
         tick_interval_s=config.tick_interval_s,
         max_writes_per_tick=config.max_writes_per_tick,
+        relay_shadow=config.relay_shadow,
+        relay_shadow_source=config.relay_shadow_source,
+        relay_shadow_rules=config.relay_shadow_variants,
+        relay_shadow_input_stale_s=config.relay_shadow_input_stale_s,
+        relay_shadow_lag_tolerance_s=config.relay_shadow_lag_tolerance_s,
     )
     coordinator.start()
 
@@ -1897,6 +2030,13 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         _LOGGER.info("all head writes closed (no armed rooms): read-only, Stage 1 behaviour")
+    if config.relay_shadow:
+        _LOGGER.info(
+            "boiler relay shadow mode on (reads %s, publishes %s/bridge/relay_shadow, "
+            "never writes a relay)",
+            config.relay_shadow_source,
+            config.base_topic,
+        )
     if args.dry_run:
         return 0
 
