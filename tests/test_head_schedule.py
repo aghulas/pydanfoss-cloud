@@ -169,7 +169,12 @@ def test_holiday_lifecycle_as_seen_on_real_heads() -> None:
 
 
 def test_home_holiday_record_wins_over_the_device_label() -> None:
-    ended = {"active": False, "temperature": 5.0}
+    ended = {
+        "active": False,
+        "temperature": 5.0,
+        "end": "2026-12-21T06:00:00+01:00",
+        "record": True,
+    }
     # Holiday over, device record still labelled "holiday", head left on the flat week: a drift.
     v = hs.compare_entry(_entry(_flat(5.0), mode="holiday", source=1, current=5.0), ended)
     assert v.status == hs.VERDICT_DIFFERS
@@ -189,6 +194,72 @@ def test_home_holiday_record_wins_over_the_device_label() -> None:
     assert hs.compare_entry(_entry(mode="holiday"), unknown).status == (
         hs.VERDICT_HOLIDAY_NOT_APPLIED
     )
+
+
+END = "2026-12-21T06:00:00+01:00"  # synthetic holiday end
+AFTER = hs.parse_time("2026-12-21T12:00:00+01:00")
+
+
+def _ended(end: Any = END, record: bool = True) -> dict[str, Any]:
+    return {"active": False, "temperature": 5.0, "end": end, "record": record}
+
+
+def _read(entry: dict[str, Any], read_at: str) -> dict[str, Any]:
+    entry["read_at"] = read_at
+    return entry
+
+
+def test_holiday_exit_timing() -> None:
+    # Read during the holiday, judged after its end: the week was right then.
+    during = _read(_entry(_flat(5.0), source=1), "2026-12-20T15:00:00+01:00")
+    v = hs.compare_entry(during, _ended(), AFTER)
+    assert v.status == hs.VERDICT_UNKNOWN and v.reason == "read before the holiday ended"
+    # Read 30 min after the end: the gateway may not have pushed the real week back yet.
+    early = _read(_entry(_flat(5.0), source=1), "2026-12-21T06:30:00+01:00")
+    assert hs.compare_entry(early, _ended(), AFTER).status == hs.VERDICT_UNKNOWN
+    # Read 3 h after the end, still flat: the exit failed for this head.
+    late = _read(_entry(_flat(5.0), source=1), "2026-12-21T09:00:00+01:00")
+    v = hs.compare_entry(late, _ended(), AFTER)
+    assert v.status == hs.VERDICT_DIFFERS
+    assert v.reason == "holiday ended, head still on holiday week"
+    # Read 3 h after the end, back on its real week: a match.
+    ok = _read(_entry(), "2026-12-21T09:00:00+01:00")
+    assert hs.compare_entry(ok, _ended(), AFTER).status == hs.VERDICT_MATCH
+    # An unreadable read time after an end: never judged.
+    assert hs.compare_entry(_read(_entry(), "?"), _ended(), AFTER).status == hs.VERDICT_UNKNOWN
+
+
+def test_holiday_end_unknown_is_no_false_alarm() -> None:
+    late = _read(_entry(_flat(5.0), source=1), "2026-12-21T09:00:00+01:00")
+    # The record is there but its end cannot be read: a holiday-like week is unknown.
+    v = hs.compare_entry(late, _ended(end=None), AFTER)
+    assert v.status == hs.VERDICT_UNKNOWN and v.reason == "holiday end unknown"
+    # An end still ahead (planned holiday): not an ended holiday, the end is not used.
+    ahead = _ended(end="2027-01-03T00:00:00+01:00")
+    assert hs.compare_entry(late, ahead, AFTER).status == hs.VERDICT_UNKNOWN
+    # No record at all: no holiday known, a flat 5 °C week is an ordinary drift.
+    v = hs.compare_entry(late, _ended(end=None, record=False), AFTER)
+    assert v.status == hs.VERDICT_DIFFERS and v.reason == "schedule differs"
+    # A head on its real week is not affected by an unknown end.
+    ok = _read(_entry(), "2026-12-21T09:00:00+01:00")
+    assert hs.compare_entry(ok, _ended(end=None), AFTER).status == hs.VERDICT_MATCH
+
+
+def test_parse_time_and_holiday_end() -> None:
+    assert hs.parse_time("2026-12-21T06:00:00+01:00") == hs.parse_time(1797829200)
+    assert hs.parse_time(1797829200000) == hs.parse_time("1797829200")
+    assert hs.parse_time("2026-12-21T06:00:00").tzinfo is not None  # type: ignore[union-attr]
+    for bad in (None, True, "soon", 12, [1]):
+        assert hs.parse_time(bad) is None
+    assert hs.parse_time(AFTER) == AFTER
+    assert hs.holiday_end({"endTime": 1797829200}) == hs.parse_time(1797829200)
+    end = hs.holiday_end({"endDate": "2027-01-03", "endTime": "00:00"})
+    assert end is not None and (end.year, end.month, end.day, end.hour) == (2027, 1, 3, 0)
+    assert hs.holiday_end({"endDate": "03/01/2027", "endTime": "07:30"}).hour == 7  # type: ignore[union-attr]
+    assert hs.holiday_end({"endDate": "2027/01/03"}).day == 3  # type: ignore[union-attr]
+    assert hs.holiday_end({"endDate": "20270103", "endTime": "xx:yy"}).day == 3  # type: ignore[union-attr]
+    for bad in (None, {}, {"endDate": ""}, {"endDate": "someday"}, "x"):
+        assert hs.holiday_end(bad) is None
 
 
 def test_skipped_and_unknown() -> None:

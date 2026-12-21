@@ -27,7 +27,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .keys import async_fetch_gateway_keys
@@ -56,6 +56,10 @@ VERDICT_HOLIDAY = "holiday"
 VERDICT_HOLIDAY_NOT_APPLIED = "holiday_not_applied"
 VERDICT_SKIPPED = "skipped"
 VERDICT_UNKNOWN = "unknown"
+
+# After a home holiday ends, the gateway pushes the real week back within about an hour (seen
+# 2026-12-21): a head read before the end plus this grace is not judged against the ended holiday.
+HOLIDAY_END_GRACE = timedelta(hours=2)
 
 # Bridge pacing: one head per step. 15 minutes by default, so a site of ~90 heads is read once a
 # day; never faster than 60 s.
@@ -151,6 +155,66 @@ def summarize_days(by_day: dict[str, str]) -> str:
     return "; ".join(f"{', '.join(days)}: {value}" for value, days in groups.items())
 
 
+def _local(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.astimezone()
+
+
+def parse_time(value: Any) -> datetime | None:
+    """An ISO 8601 string, or an epoch in seconds or milliseconds -> aware datetime, else None.
+
+    A naive time is taken as local time.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, datetime):
+        return _local(value)
+    if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip().isdigit()):
+        n = float(value)
+        if n > 1e11:
+            n /= 1000
+        if n > 1e9:
+            return datetime.fromtimestamp(n, tz=UTC)
+        return None
+    if isinstance(value, str):
+        try:
+            return _local(datetime.fromisoformat(value.strip()))
+        except ValueError:
+            return None
+    return None
+
+
+def holiday_end(detail: Any) -> datetime | None:
+    """The end of a holiday from a ``vacation.detail`` record, parsed defensively. None if unknown.
+
+    The record's shape is cloud-defined (seen: ``startDate, startTime, endDate, endTime``): an
+    epoch in any end field, or a date (``YYYY-MM-DD``, ``YYYY/MM/DD``, ``YYYYMMDD``,
+    ``DD/MM/YYYY``) with an optional ``HH:MM`` time, taken as local time.
+    """
+    if not isinstance(detail, dict):
+        return None
+    for key in ("endTime", "endDate", "end", "endTs", "endTimestamp"):
+        epoch = detail.get(key)
+        numeric = isinstance(epoch, (int, float)) or (isinstance(epoch, str) and epoch.isdigit())
+        if numeric and (dt := parse_time(epoch)) is not None:
+            return dt
+    date = detail.get("endDate")
+    if not isinstance(date, str) or not date.strip():
+        return None
+    time_s = detail.get("endTime")
+    hhmm = time_s.strip() if isinstance(time_s, str) and ":" in time_s else "00:00"
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d", "%d/%m/%Y"):
+        try:
+            day = datetime.strptime(date.strip(), fmt)
+        except ValueError:
+            continue
+        try:
+            h, _, m = hhmm.partition(":")
+            return _local(day.replace(hour=int(h), minute=int(m[:2] or 0)))
+        except ValueError:
+            return _local(day)
+    return None
+
+
 # --- verdict (pure, Companion side) -----------------------------------------------------------
 
 
@@ -203,7 +267,9 @@ def _preheat(verdict: Verdict, head: dict[str, Any], cloud: dict[str, Any]) -> V
     return verdict
 
 
-def compare_entry(entry: Any, home_holiday: dict[str, Any] | None = None) -> Verdict:
+def compare_entry(
+    entry: Any, home_holiday: dict[str, Any] | None = None, now: datetime | None = None
+) -> Verdict:
     """Verdict for one ``bridge/head_schedules`` entry.
 
     - ``unknown``: the head was not read (``unreadable``), a day is missing, or the cloud side
@@ -222,6 +288,12 @@ def compare_entry(entry: Any, home_holiday: dict[str, Any] | None = None) -> Ver
         (comfort/setback), and a head still on a holiday-like week is ``differs`` ("holiday
         ended, head still on holiday week"). With no usable cloud week: ``unknown``, never
         ``holiday``.
+      - Timing. ``home_holiday["end"]`` is when the holiday ended. A head read before that end
+        plus ``HOLIDAY_END_GRACE`` (2 h, the gateway's push back) is ``unknown`` ("read before
+        the holiday ended"): its week was right when it was read. An ended holiday whose end is
+        unknown while its record is there (``home_holiday["record"]``) makes a holiday-like week
+        ``unknown`` too, never a false alarm. With no record at all, no holiday is known: a
+        holiday-like week is an ordinary drift.
       - No home record known (older bridge): the label alone decides, as in the first case.
     - Schedule modes (``at_home`` / ``leaving_home``): per day, the head's setpoint segments
       against the cloud's slots at the cloud's comfort/setback (``match`` / ``differs``). The
@@ -255,6 +327,13 @@ def compare_entry(entry: Any, home_holiday: dict[str, Any] | None = None) -> Ver
     home_active = home_holiday.get("active") if home_holiday else None
     home_known = isinstance(home_active, bool)
     ended = home_known and not home_active
+    end = parse_time(home_holiday.get("end")) if home_holiday else None
+    if ended and end is not None and end <= (now or datetime.now(UTC)):
+        read_at = parse_time(entry.get("read_at"))
+        if read_at is None or read_at < end + HOLIDAY_END_GRACE:
+            return _preheat(Verdict(VERDICT_UNKNOWN, "read before the holiday ended"), head, cloud)
+    else:
+        end = None
     if mode in HOLIDAY_MODES and not ended:
         if holiday_temp is None:
             return _preheat(Verdict(VERDICT_UNKNOWN, "holiday setpoint unknown"), head, cloud)
@@ -297,7 +376,10 @@ def compare_entry(entry: Any, home_holiday: dict[str, Any] | None = None) -> Ver
             and holiday_temp is not None
             and max(c for segs in week.values() for _, c in segs) <= holiday_temp + TOLERANCE
         ):
-            v.reason = "holiday ended, head still on holiday week"
+            if end is None and home_holiday and home_holiday.get("record"):
+                return _preheat(Verdict(VERDICT_UNKNOWN, "holiday end unknown"), head, cloud)
+            if end is not None:
+                v.reason = "holiday ended, head still on holiday week"
         v.reason = v.reason or "schedule differs"
     return _preheat(v, head, cloud)
 
