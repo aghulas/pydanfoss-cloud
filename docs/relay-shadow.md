@@ -28,7 +28,10 @@ of them can become the target of a coordinator write.
 
 **Room → heads.** `danfoss2mqtt` publishes each head's Tuya room as `danfoss.room_id` on
 `bridge/devices` (added with this stage). With it, every head of a linked room is found, grouped or
-isolated (`resolved_by: "room_id"`). With an older bridge, rooms are matched to schedule groups by
+isolated (`resolved_by: "room_id"`), and a linked room that holds no head is idle. The path is
+chosen per relay home: exact as soon as one head of that home carries `danfoss.room_id`. The
+relay's linked-room ids and the heads' room ids are the same Tuya room ids (type 4); this was
+checked read-only on the live broker on 2026-12-21. With an older bridge, rooms are matched to schedule groups by
 name, case-folded and alphanumerics only, as the Companion does (`resolved_by: "name"`). An
 unmatched or ambiguous name makes the room unknown. The name path cannot see an isolated head, and
 an isolated head is what kept a relay ON in December, so the comparison is meaningful only once
@@ -36,12 +39,13 @@ an isolated head is what kept a relay ON in December, so the comparison is meani
 
 ## Decision (never guessed)
 
-- **Head.** It *calls* when it is online, its last state is fresher than `input_stale_s`, and
-  `heat_required` is true. It is *idle* when online, fresh and false. It is *offline* (no vote) when
+- **Head.** It *calls* when it is online, its last `heat_required` is fresher than
+  `input_stale_s`, and it is true. A state message without `heat_required` does not refresh it: the
+  bridge leaves the key out when a poll did not read DP 162. It is *idle* when online, fresh and false. It is *offline* (no vote) when
   its availability or descriptor says so. Anything else is *unknown*. `pi_heating_demand` and
   `running_state` do not vote.
 - **Linked room.** It calls when one head calls. It is idle when every voting head is idle.
-  Otherwise it is unknown: no voting head, an unknown head, or the room not resolved. Unlinked
+  Otherwise it is unknown: an unknown head, every head offline, or the room not resolved by name. Unlinked
   rooms are listed but never vote.
 - **Relay, for a rule with `min_rooms_calling = k`.** The relay is wanted ON when `k` rooms are known
   to call. It is OFF when the known calling rooms plus the unknown rooms stay below `k`.

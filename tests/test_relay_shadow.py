@@ -178,7 +178,10 @@ def _shadow(
     *, with_room_ids: bool = True, rules: tuple[RelayRule, ...] = DEFAULT_RULES
 ) -> RelayShadow:
     sh = RelayShadow(rules=rules, input_stale_s=900, lag_tolerance_s=300, max_gap_s=300)
-    rid = (lambda r: {"room_id": r}) if with_room_ids else (lambda r: {})
+
+    def rid(room: str) -> dict[str, str]:
+        return {"room_id": room, "home_id": "h1"} if with_room_ids else {"home_id": "h1"}
+
     devices = [
         RELAY,
         _desc("Head 1", "head01", "head", **rid("r1")),
@@ -288,6 +291,55 @@ def test_stale_heads_and_offline_sources_are_unknown() -> None:
     assert out["source_online"] is False
     assert out["relays"]["relay01"]["unknown_reason"] == rs.UNKNOWN_SOURCE_OFFLINE
     assert out["relays"]["relay01"]["reported"] is None
+
+
+def test_missing_heat_required_ages_instead_of_staying_fresh() -> None:
+    sh = _shadow()
+    _feed(sh, 0, True, {"Head 1": True})
+    for t in (300, 600, 900, 1_200):
+        sh.ingest("Relay A", json.dumps({"state": "ON"}), t)
+        for name in ("Head 1", "Head 2", "Head 3"):  # polls that did not read DP 162
+            sh.ingest(name, json.dumps({"local_temperature": 19.5}), t)
+    relay = sh.evaluate(1_200, 2_200)["relays"]["relay01"]
+    one = next(r for r in relay["rooms"] if r["room_id"] == "r1")
+    assert one["calling"] is None and one["heads_unknown"] == 1
+    assert relay["wanted"]["baseline"] is None and relay["unknown_reason"] == rs.UNKNOWN_DEMAND
+
+
+def test_exact_room_without_heads_is_idle_and_resolution_is_per_home() -> None:
+    sh = RelayShadow()
+    devices = [
+        RELAY,  # home h1
+        _desc("Head 1", "head01", "head", room_id="r1", home_id="h1"),
+        # A head of another home, whose room map is known: it must not switch h1 to exact.
+        _desc("Head 9", "head09", "head", room_id="r9", home_id="h2"),
+    ]
+    sh.ingest("bridge/devices", json.dumps(devices), 0)
+    sh.ingest("bridge/relays", json.dumps(LINKS), 0)
+    sh.ingest("Relay A", json.dumps({"state": "OFF"}), 0)
+    sh.ingest("Head 1", json.dumps({"heat_required": False}), 0)
+    relay = sh.evaluate(0, 1_000)["relays"]["relay01"]
+    two = next(r for r in relay["rooms"] if r["room_id"] == "r2")
+    assert two["resolved_by"] == "room_id" and two["heads"] == 0 and two["calling"] is False
+    assert relay["wanted"]["baseline"] is False and relay["agree"] is True
+
+    # Home h1 without any room id: name matching, never the exact path of home h2.
+    sh = RelayShadow()
+    devices = [RELAY, _desc("Head 1", "head01", "head", home_id="h1"), devices[2]]
+    sh.ingest("bridge/devices", json.dumps(devices), 0)
+    sh.ingest("bridge/relays", json.dumps(LINKS), 0)
+    relay = sh.evaluate(0, 1_000)["relays"]["relay01"]
+    assert {r.get("resolved_by") for r in relay["rooms"] if r["linked"]} == {None}
+
+
+def test_room_with_all_heads_offline_stays_unknown() -> None:
+    sh = _shadow()
+    _feed(sh, 0, False, {})
+    sh.ingest("Head 1/availability", "offline", 0)
+    relay = sh.evaluate(0, 1_000)["relays"]["relay01"]
+    one = next(r for r in relay["rooms"] if r["room_id"] == "r1")
+    assert one["calling"] is None and one["heads_offline"] == 1
+    assert relay["wanted"]["baseline"] is None
 
 
 def test_relay_never_reported_and_links_unknown() -> None:
@@ -422,8 +474,8 @@ def _coordinator(**kw: Any) -> tuple[FakeTransport, RoomCoordinator, _Clock]:
 def _feed_bridge(tx: FakeTransport, relay_on: bool, calls: dict[str, bool]) -> None:
     devices = [
         RELAY,
-        _desc("Head 1", "head01", "head", room_id="r1"),
-        _desc("Head 2", "head02", "head", room_id="r2"),
+        _desc("Head 1", "head01", "head", room_id="r1", home_id="h1"),
+        _desc("Head 2", "head02", "head", room_id="r2", home_id="h1"),
     ]
     tx.inject("danfoss2mqtt/bridge/state", "online")
     tx.inject("danfoss2mqtt/bridge/devices", devices)

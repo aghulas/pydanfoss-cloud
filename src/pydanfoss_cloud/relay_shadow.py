@@ -434,7 +434,11 @@ class RelayShadow:
         if not isinstance(payload, dict):
             return
         decode_z2m_state(entry.dev, payload)
-        entry.seen_at = now
+        # Freshness is that of the value that votes. The bridge leaves ``heat_required`` out of a
+        # head's state when a poll did not read it: the previous value then ages, and turns
+        # unknown after ``input_stale_s``, instead of passing for fresh.
+        if entry.dev.is_relay or payload.get("heat_required") is not None:
+            entry.seen_at = now
 
     # --- resolution -----------------------------------------------------------------------------
 
@@ -443,12 +447,15 @@ class RelayShadow:
     ) -> tuple[list[_Device] | None, str | None]:
         """Heads of one linked Tuya room, and how they were found (None: not resolvable).
 
-        Exact when the bridge publishes each head's Tuya room (``danfoss.room_id``); otherwise by
-        the room's name against the schedule groups of ``bridge/rooms`` (one match only, in the
-        relay's home when known). The name path cannot see heads that are in no group.
+        Exact when the bridge publishes the heads' Tuya room (``danfoss.room_id``) for the
+        relay's home (decided per home, so a home whose room map was never read falls back
+        alone); otherwise by the room's name against the schedule groups of ``bridge/rooms`` (one
+        match only, in the relay's home when known). The name path cannot see heads that are in
+        no group.
         """
         heads = [d for d in self._devices.values() if d.dev.is_head]
-        if any(d.room_id is not None for d in heads):
+        in_home = [d for d in heads if relay_home is None or d.home_id == relay_home]
+        if any(d.room_id is not None for d in in_home):
             return [d for d in heads if d.room_id == room_id], RESOLVED_BY_ROOM_ID
         key = norm_name(name)
         if not key or self._groups is None:
@@ -552,7 +559,12 @@ class RelayShadow:
                     room["room_id"], room["name"], relay.home_id if relay else None
                 )
                 votes = [] if heads is None else [self._head_vote(h, now) for h in heads]
-                demand = None if heads is None else room_demand(votes)
+                if heads is None:
+                    demand: bool | None = None
+                elif not heads and how == RESOLVED_BY_ROOM_ID:
+                    demand = False  # known to hold no head: nothing in it can call
+                else:
+                    demand = room_demand(votes)
                 demands.append(demand)
                 view.update(
                     {
