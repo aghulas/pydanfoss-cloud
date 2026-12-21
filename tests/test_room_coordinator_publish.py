@@ -195,6 +195,42 @@ def test_full_republication_after_broker_reconnect() -> None:
     assert _counts(tx) == tuple(c + 1 for c in baseline), "and only once"
 
 
+def test_short_outage_between_two_ticks_is_caught_by_connect_generation() -> None:
+    """An outage shorter than a tick: ``connected`` is never seen False, the counter moves."""
+    tx, coord, _store, clock = _setup()
+    tx.connect_generation = 1
+    coord._connect_generation = 1  # noqa: SLF001 - as recorded by start()
+    coord.tick()
+    baseline = _counts(tx)
+    online_before = tx.all(f"{BASE}/bridge/state").count("online")
+
+    tx.connect_generation = 2  # disconnected and reconnected between two ticks
+    clock.mono += 15
+    coord.tick()
+    assert _counts(tx) == tuple(c + 1 for c in baseline)
+    assert tx.all(f"{BASE}/bridge/state").count("online") == online_before + 1
+
+    clock.mono += 15
+    coord.tick()
+    assert _counts(tx) == tuple(c + 1 for c in baseline), "only once per reconnection"
+
+
+def test_reconnect_counting_transport_counts_successful_connections() -> None:
+    from pydanfoss_cloud.room_coordinator import _ReconnectCountingTransport
+
+    class _Client:
+        def subscribe(self, *_a, **_k) -> None:  # noqa: ANN002, ANN003
+            pass
+
+    transport = _ReconnectCountingTransport("broker.invalid")
+    transport._on_connect(_Client(), None, None, 5)  # noqa: SLF001 - refused
+    assert transport.connect_generation == 0
+    transport._on_connect(_Client(), None, None, 0)  # noqa: SLF001
+    transport._on_connect(_Client(), None, None, 0)  # noqa: SLF001
+    assert transport.connect_generation == 2
+    assert transport.connected is True
+
+
 def test_publication_while_disconnected_is_retried() -> None:
     tx, coord, _store, clock = _setup()
     coord.tick()

@@ -155,6 +155,23 @@ def _extract_room_id(payload: Mapping[str, Any]) -> str:
     raise RoomStoreError("room_id is required")
 
 
+class _ReconnectCountingTransport(PahoMqttTransport):
+    """Paho transport that counts successful (re)connections in ``connect_generation``.
+
+    A broker outage usually lasts less than a tick (paho reconnects after 2 s), so polling
+    ``connected`` would miss it; the coordinator compares this counter at each tick instead.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.connect_generation = 0
+
+    def _on_connect(self, client: Any, _userdata: Any, _flags: Any, rc: int) -> None:
+        super()._on_connect(client, _userdata, _flags, rc)
+        if rc == 0:
+            self.connect_generation += 1
+
+
 class RoomCoordinator:
     """Room coordinator over a Zigbee2MQTT prefix, transport-agnostic (testable).
 
@@ -273,6 +290,7 @@ class RoomCoordinator:
         self._published: dict[str, str] = {}
         self._heat_demand_last: float | None = None
         self._was_connected: bool | None = None
+        self._connect_generation: int | None = None
         # (action, transaction) -> (monotonic time, payload digest, reply JSON or None if pending)
         self._txn_lock = threading.Lock()
         self._txn: OrderedDict[tuple[str, str], tuple[float, str, str | None]] = OrderedDict()
@@ -295,6 +313,7 @@ class RoomCoordinator:
         if self._enable_holidays:
             self._reconcile_holidays(self._wall_now())
         self._was_connected = self._transport_connected()
+        self._connect_generation = self._transport_generation()
         self.republish(force=True)
         if self._tick_interval_s > 0:
             self._tick_thread = threading.Thread(
@@ -594,13 +613,26 @@ class RoomCoordinator:
         if self._tick_interval_s <= 0:
             self.republish()
 
+    def _transport_generation(self) -> int | None:
+        generation = getattr(self._tx, "connect_generation", None)
+        return generation if isinstance(generation, int) else None
+
     def _check_reconnect(self) -> bool:
-        """Detect a broker reconnection since the last tick; resend everything if so."""
+        """Detect a broker reconnection since the last tick; resend everything if so.
+
+        A transport exposing ``connect_generation`` (count of successful connections) catches an
+        outage shorter than a tick; otherwise a ``connected`` False -> True edge between two ticks.
+        """
         connected = self._transport_connected()
-        if connected is None:
-            return False
-        reconnected = connected and self._was_connected is False
-        self._was_connected = connected
+        generation = self._transport_generation()
+        if generation is not None:
+            reconnected = generation != self._connect_generation and connected is not False
+            if reconnected:
+                self._connect_generation = generation
+        else:
+            reconnected = connected is True and self._was_connected is False
+        if connected is not None:
+            self._was_connected = connected
         if reconnected:
             self.on_broker_reconnect()
         return reconnected
@@ -2109,7 +2141,7 @@ def run_coordinator(
     """Connect, run the coordinator, and block until ``stop_event`` is set (or SIGINT/SIGTERM)."""
     own_transport = transport is None
     if transport is None:
-        paho = PahoMqttTransport(
+        paho = _ReconnectCountingTransport(
             host=config.mqtt_host,
             port=config.mqtt_port,
             base_topic=config.base_topic,
