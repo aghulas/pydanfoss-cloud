@@ -8,6 +8,11 @@ different rule would have saved. **It writes nothing**: no relay command, no `/s
 topic. Code: `src/pydanfoss_cloud/relay_shadow.py` (pure, no transport), wired in
 `room_coordinator.py`.
 
+For a relay paired to **Zigbee2MQTT** (no `bridge/relays`, no `danfoss.room_id`, no definition),
+see `docs/relay-zigbee2mqtt.md`: option `relays_z2m`, topic `bridge/relays`, and the drive stage
+(closed by default). This page covers the `danfoss2mqtt` source only, which keeps running for the
+relays still on a gateway.
+
 ## Inputs (read only, local broker)
 
 All from the `relay_shadow_source` prefix (default `danfoss2mqtt`). No cloud or tunnel request is

@@ -63,6 +63,8 @@ UNKNOWN_GAP = "gap"
 
 RESOLVED_BY_ROOM_ID = "room_id"
 RESOLVED_BY_NAME = "name"
+# Zigbee2MQTT relays (``relay_z2m``): the room's heads are the coordinator store's members.
+RESOLVED_BY_STORE = "store"
 
 
 # --- rules ---------------------------------------------------------------------------------------
@@ -561,7 +563,7 @@ class RelayShadow:
                 votes = [] if heads is None else [self._head_vote(h, now) for h in heads]
                 if heads is None:
                     demand: bool | None = None
-                elif not heads and how == RESOLVED_BY_ROOM_ID:
+                elif not heads and how in (RESOLVED_BY_ROOM_ID, RESOLVED_BY_STORE):
                     demand = False  # known to hold no head: nothing in it can call
                 else:
                     demand = room_demand(votes)
