@@ -40,6 +40,19 @@ today: no write limit, no linked bounds, no per-head switch, no program.
 - **Still to confirm**: the channel itself — a retained `bridge/descriptor` rather than
   Zigbee2MQTT-style `exposes` in `bridge/devices`.
 
+## Head schedule audit (`bridge/head_schedules`, read-only)
+
+Opt-in (`head_schedule_audit`, off by default; `head_schedule_interval`, 900 s, never under 60 s).
+The bridge reads **one head per period**, in turn, through the local tunnel: the standard
+attributes and the seven days of its weekly schedule, eight read frames, the link opened and
+closed for that head. In the same step it reads the cloud schedule of the same target (the room
+for a grouped head, the head itself for an isolated one). It publishes the retained topic
+`bridge/head_schedules`, the last entry per head; a failed read gives `status: "unreadable"`.
+Nothing is written. It needs the `local` extra (tinytuya); without it the audit logs one warning
+and publishes nothing. The comparison (`head_schedule.compare_entry`) runs in the Home Assistant
+Companion, which raises the repairs. Payload and rules: `docs/companion-contract.md` §3 in
+`aghulas/ha-danfoss-ally`.
+
 ## Room coordinator (`danfoss-room-coordinator`)
 
 A standalone, read-only aggregator for heads on a Zigbee2MQTT coordinator with no Danfoss gateway
