@@ -50,6 +50,18 @@ its **own** prefix, and answers `bridge/request/room/*` (`docs/z2m-cloud-parity.
 danfoss-room-coordinator --source-prefix zigbee2mqtt --base-topic danfoss-rooms --store-path rooms.json
 ```
 
+### Boiler relay shadow mode (`bridge/relay_shadow`, read only)
+
+The coordinator reads the cloud boiler relays, their linked rooms and their heads from
+`danfoss2mqtt` (`--relay-shadow-source`, read only). For each relay, it computes the ON/OFF decision it
+*would* take and compares it with the relay's reported state. Over the window, it measures the
+agreement and the ON time each variant rule (`min_rooms_2`, `hysteresis`) would save. It publishes
+the result, retained, on `<base>/bridge/relay_shadow`. It **writes nothing**: there is no relay
+command, no `/set` and no request topic. It adds no cloud or tunnel traffic, so it is on by default
+(`--no-relay-shadow` turns it off). `danfoss2mqtt` now publishes each head's Tuya room as
+`danfoss.room_id` on `bridge/devices`, so that isolated heads are counted. Contract:
+[`docs/relay-shadow.md`](docs/relay-shadow.md).
+
 ### Write stages 2–7 (closed by default)
 
 Every write stage is **closed by default**:

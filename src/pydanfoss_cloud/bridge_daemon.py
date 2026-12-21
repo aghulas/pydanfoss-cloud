@@ -342,6 +342,9 @@ class StandaloneDanfoss2MqttDaemon:
         self._relay_rooms: dict[str, list[dict[str, Any]]] = {}
         # Isolated head -> its Tuya room's sensor (``isolated_head_sensors``), last known.
         self._head_sensors: dict[str, str] = {}
+        # Head -> its Tuya room id (``DeviceRooms``), last known: published as ``danfoss.room_id``
+        # so a reader can find the heads of a room ``bridge/relays`` lists, grouped or isolated.
+        self._head_rooms: dict[str, str] = {}
         # Sensor room writes: closed by default (``sensor_rooms``). ``_sensor_rooms`` is the last
         # ``bridge/sensor_rooms`` payload: a sensor is only offered ``sensor_room`` once its room
         # and its home's rooms are known.
@@ -445,6 +448,7 @@ class StandaloneDanfoss2MqttDaemon:
         device_home: dict[str, str] | None = None,
         relays: dict[str, list[dict[str, Any]]] | None = None,
         head_sensors: dict[str, str] | None = None,
+        device_rooms: dict[str, str] | None = None,
     ) -> None:
         """Publish ``bridge/devices``, ``bridge/rooms``, ``bridge/holidays``, ``bridge/relays`` and
         all device states.
@@ -459,6 +463,9 @@ class StandaloneDanfoss2MqttDaemon:
         ``head_sensors`` maps an isolated head (in no schedule group) to the room sensor of its Tuya
         room (``isolated_head_sensors``), published as ``danfoss.room_sensor`` on the head's entry.
         ``None`` keeps the last known map (like ``rooms``): one failed group read does not drop it.
+
+        ``device_rooms`` maps a device to its Tuya room id (``DeviceRooms``), published as
+        ``danfoss.room_id`` on each head's entry (read only; ``None`` or ``{}`` keeps the last map).
         """
         self._devices = {d.id: d for d in devices}
         if local_attrs is not None:
@@ -473,6 +480,8 @@ class StandaloneDanfoss2MqttDaemon:
             self._relay_rooms = {rid: list(r) for rid, r in relays.items()}
         if head_sensors is not None:
             self._head_sensors = dict(head_sensors)
+        if device_rooms:
+            self._head_rooms = dict(device_rooms)
         self._friendly_of = unique_friendly_names(
             [d for d in devices if d.is_head or d.is_sensor or d.is_relay]
         )
@@ -487,6 +496,9 @@ class StandaloneDanfoss2MqttDaemon:
                     sensor_id = self._head_sensors.get(dev.id)
                     if sensor_id and dev.id not in self._grouped:
                         desc["danfoss"]["room_sensor"] = sensor_id
+                    head_room = self._head_rooms.get(dev.id)
+                    if head_room:
+                        desc["danfoss"]["room_id"] = str(head_room)
                 elif dev.is_relay:
                     desc.setdefault("danfoss", {})["set_keys"] = self.relay_set_keys_for(dev)
                 elif dev.is_sensor:
@@ -1616,6 +1628,7 @@ async def async_run_bridge(
                     device_home=dev_home,
                     relays=relays,
                     head_sensors=head_sensors,
+                    device_rooms=dev_room_map,
                 )
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("danfoss2mqtt: poll cycle failed")
