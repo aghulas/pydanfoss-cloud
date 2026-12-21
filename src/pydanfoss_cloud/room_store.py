@@ -16,6 +16,10 @@ view (``docs/z2m-cloud-parity.md`` §5, "publishes what the heads report, never 
 
 Invariant (§5.1 "Single owner per head"): a head belongs to **at most one** room. The mutators
 refuse a member already owned by another room.
+
+Runtime arming: the store also keeps the set of rooms armed **at run time** (``room/arm``), so an
+arming survives a restart without touching the add-on's ``armed_rooms`` option. The coordinator's
+effective armed set is that option **union** this set; deleting a room drops its runtime arming.
 """
 
 from __future__ import annotations
@@ -177,6 +181,7 @@ class RoomStore:
         self._path: Path | None = Path(path) if path is not None else None
         self._rooms: dict[str, CoordinatorRoom] = {}
         self._holidays: dict[str, CoordinatorHoliday] = {}
+        self._armed: set[str] = set()
 
     # --- persistence ---------------------------------------------------------------------------
 
@@ -184,6 +189,7 @@ class RoomStore:
         """Load from disk if the file exists; an absent or empty file is an empty store."""
         self._rooms = {}
         self._holidays = {}
+        self._armed = set()
         if self._path is None or not self._path.exists():
             return self
         raw = self._path.read_text(encoding="utf-8").strip()
@@ -200,6 +206,10 @@ class RoomStore:
             if isinstance(entry, Mapping):
                 hol = CoordinatorHoliday.from_dict(entry)
                 self._holidays[hol.holiday_id] = hol
+        armed = data.get("armed_rooms", []) if isinstance(data, Mapping) else []
+        if isinstance(armed, list):
+            # An arming whose room is gone (file edited by hand) is dropped, never kept dangling.
+            self._armed = {str(r).strip() for r in armed if str(r).strip() in self._rooms}
         return self
 
     def save(self) -> None:
@@ -213,6 +223,8 @@ class RoomStore:
         }
         if self._holidays:
             payload["holidays"] = [h.to_dict() for h in self._holidays.values()]
+        if self._armed:
+            payload["armed_rooms"] = sorted(self._armed)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         tmp.replace(self._path)
@@ -322,7 +334,36 @@ class RoomStore:
     def delete(self, room_id: str) -> None:
         self.get(room_id)  # raise if unknown
         del self._rooms[room_id]
+        self._armed.discard(room_id)
         self.save()
+
+    # --- runtime arming -------------------------------------------------------------------------
+
+    def armed_rooms(self) -> frozenset[str]:
+        """Rooms armed at run time (``room/arm``), persisted; the add-on option is not included."""
+        return frozenset(self._armed)
+
+    def arm(self, room_ids: Iterable[str]) -> list[str]:
+        """Arm existing rooms at run time; all or nothing. Return the ids newly armed."""
+        ids = self._clean_ids(room_ids)
+        for rid in ids:
+            self.get(rid)  # raise if unknown: nothing is armed
+        added = [rid for rid in ids if rid not in self._armed]
+        if added:
+            self._armed.update(added)
+            self.save()
+        return added
+
+    def disarm(self, room_ids: Iterable[str]) -> list[str]:
+        """Drop the runtime arming of existing rooms; all or nothing. Return the ids disarmed."""
+        ids = self._clean_ids(room_ids)
+        for rid in ids:
+            self.get(rid)
+        removed = [rid for rid in ids if rid in self._armed]
+        if removed:
+            self._armed.difference_update(removed)
+            self.save()
+        return removed
 
     # --- holidays (Stage 7) --------------------------------------------------------------------
 
@@ -397,6 +438,13 @@ class RoomStore:
         self.save()
 
     # --- helpers -------------------------------------------------------------------------------
+
+    @staticmethod
+    def _clean_ids(room_ids: Iterable[str]) -> list[str]:
+        ids = list(dict.fromkeys(str(r).strip() for r in room_ids if str(r).strip()))
+        if not ids:
+            raise RoomStoreError("room_id or room_ids is required")
+        return ids
 
     @staticmethod
     def _clean_members(members: Iterable[str]) -> tuple[str, ...]:
