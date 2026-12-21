@@ -23,6 +23,12 @@ It provides:
   session; the write path carries the DPs proven on real hardware only (`writes.MQTT_WRITE_DPS`).
 - `bridge_daemon` — standalone `danfoss2mqtt` bridge (CLI `danfoss2mqtt`): publishes the gateway
   fleet and native rooms in the Zigbee2MQTT dialect on Mosquitto.
+- `firmware` — the bridge's read-only firmware tracking: per gateway, the Main/ZigBee module
+  versions, a pending update and every sub-device's ZigBee version (three reads per gateway, never
+  one per head), the last versions kept in the state directory, and the message center's firmware
+  messages to date a change. Published as `bridge/gateways`, `software_build_id` in
+  `bridge/devices` and a `firmware_changed` `bridge/event` (option `firmware_interval`, 12 h,
+  0 = off). Contract: `docs/companion-contract.md` §3 in `ha-danfoss-ally`.
 - `room_store` / `room_view` / `room_coordinator` — **read-only room coordinator** (CLI
   `danfoss-room-coordinator`), a sibling of `danfoss2mqtt` for heads on a Zigbee2MQTT coordinator
   with no gateway/cloud. It keeps its own room store, aggregates what the heads **report** into

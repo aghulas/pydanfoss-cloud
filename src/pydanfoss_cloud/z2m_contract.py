@@ -100,7 +100,7 @@ def encode_z2m_descriptor(dev: DanfossDevice) -> dict[str, Any]:
         model = "014G2461"
         desc = "Danfoss Ally radiator thermostat"
 
-    return {
+    entry: dict[str, Any] = {
         "friendly_name": clean_friendly_name(dev.name, dev.id),
         "ieee_address": ieee,
         "type": "EndDevice",
@@ -118,6 +118,12 @@ def encode_z2m_descriptor(dev: DanfossDevice) -> dict[str, Any]:
             "category": dev.category,
         },
     }
+    # Zigbee2MQTT's own firmware fields, at the top level like Z2M: only when the version was read
+    # (``date_code`` is not known on this path and stays empty).
+    if dev.software_build_id:
+        entry["software_build_id"] = dev.software_build_id
+        entry["date_code"] = ""
+    return entry
 
 
 def encode_z2m_state(
@@ -276,7 +282,17 @@ def decode_z2m_descriptor(entry: dict[str, Any]) -> DanfossDevice | None:
         node_id=ieee.removeprefix("0x") if ieee else None,
         mesh_id=danfoss_meta.get("mesh_id"),
         online=not bool(entry.get("disabled", False)),
+        software_build_id=_build_id(entry.get("software_build_id")),
     )
+
+
+def _build_id(value: Any) -> str | None:
+    """``software_build_id`` of a descriptor (Z2M or danfoss2mqtt): a non-empty string or None."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return str(value)
+    return None
 
 
 def decode_z2m_state(
