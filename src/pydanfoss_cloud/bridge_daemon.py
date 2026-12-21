@@ -52,6 +52,7 @@ from .descriptor import (
     build_info,
     rooms_by_id,
 )
+from .head_schedule import DEFAULT_AUDIT_INTERVAL, async_run_audit
 from .head_settings import (
     SETTING_KEYS,
     HeadSettingsGate,
@@ -147,6 +148,12 @@ class BridgeConfig:
     state_dir: Path | None = None
     # Name the cloud shows in that notice ("A(n) <label> mobile phone has just logged in").
     device_label: str = "danfoss2mqtt"
+    # Head <-> cloud schedule audit (``bridge/head_schedules``, ``head_schedule``): read ONE head's
+    # weekly schedule through the local tunnel every ``head_schedule_interval`` seconds,
+    # read-only. OFF by default: it adds tunnel traffic on the user's gateways and needs the
+    # ``local`` extra (tinytuya); without it the audit publishes nothing.
+    head_schedule_audit: bool = False
+    head_schedule_interval: int = DEFAULT_AUDIT_INTERVAL
 
     @property
     def has_cloud_credentials(self) -> bool:
@@ -1590,6 +1597,21 @@ async def async_run_bridge(
             _LOGGER.exception("danfoss2mqtt: cloud-MQTT link setup failed")
             cloud_link = None
 
+    audit_task: asyncio.Task[None] | None = None
+    if config.head_schedule_audit:
+        publish_raw = transport.publish
+        audit_task = asyncio.create_task(
+            async_run_audit(
+                client,
+                fleet,
+                lambda entries: publish_raw(
+                    f"{daemon.base_topic}/bridge/head_schedules", json.dumps(entries), retain=True
+                ),
+                stop,
+                config.head_schedule_interval,
+            )
+        )
+
     saved: tuple[str | None, str | None] | None = None
     try:
         while not stop.is_set():
@@ -1636,6 +1658,10 @@ async def async_run_bridge(
             for task in done:
                 task.result()
     finally:
+        if audit_task is not None:
+            audit_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await audit_task
         if cloud_link is not None:
             with contextlib.suppress(Exception):
                 await loop.run_in_executor(None, cloud_link.stop)
@@ -1791,6 +1817,22 @@ def load_bridge_config(
             ).strip()
             or None
         ),
+        head_schedule_audit=_truthy(
+            _pick(
+                "head_schedule_audit",
+                "head_schedule_audit",
+                "DANFOSS_HEAD_SCHEDULE_AUDIT",
+                False,
+            )
+        ),
+        head_schedule_interval=int(
+            _pick(
+                "head_schedule_interval",
+                "head_schedule_interval",
+                "DANFOSS_HEAD_SCHEDULE_INTERVAL",
+                DEFAULT_AUDIT_INTERVAL,
+            )
+        ),
     )
 
 
@@ -1872,6 +1914,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="sensor_rooms_trial_sensor",
         default=None,
         help="Confine sensor room writes to this one sensor (device id): supervised first write",
+    )
+    parser.add_argument(
+        "--head-schedule-audit",
+        dest="head_schedule_audit",
+        action="store_true",
+        default=None,
+        help="Read one head's weekly schedule through the local tunnel per period, read-only "
+        "(bridge/head_schedules; needs the 'local' extra)",
+    )
+    parser.add_argument(
+        "--head-schedule-interval",
+        dest="head_schedule_interval",
+        type=int,
+        default=None,
+        help=f"Seconds between two head reads (default: {DEFAULT_AUDIT_INTERVAL}, min 60)",
     )
     parser.add_argument(
         "--dry-run",
