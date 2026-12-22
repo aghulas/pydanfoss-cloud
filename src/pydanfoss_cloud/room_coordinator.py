@@ -38,7 +38,7 @@ import signal
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -413,7 +413,16 @@ class RoomCoordinator:
         # ``#`` (not ``+``): room actions are two segments, e.g. ``bridge/request/room/create``.
         self._tx.subscribe(f"{self._base}/bridge/request/#", self._on_request)
         if self._enable_holidays:
-            self._reconcile_holidays(self._wall_now())
+            wall = self._wall_now()
+            with self._lock:
+                joins = self._holiday_joins(self._armed_rooms, wall)
+            if joins:
+                _LOGGER.info(
+                    "room coordinator: armed rooms that join a running holiday at this first pass "
+                    "(holiday setpoint sent to their heads): %s",
+                    joins,
+                )
+            self._reconcile_holidays(wall)
         self._was_connected = self._transport_connected()
         self._connect_generation = self._transport_generation()
         self.republish(force=True)
@@ -919,10 +928,9 @@ class RoomCoordinator:
         for dev, payload in writes:
             self._publish_payload(dev, payload)
 
-    def _publish_payload(self, dev: DanfossDevice, payload: Mapping[str, Any]) -> None:
-        addr = normalize_address(dev.id)
+    def _owner_armed(self, addr: str) -> tuple[str | None, bool]:
+        """The room owning head ``addr`` (normalized) and whether it is armed now."""
         with self._lock:
-            armed = self._armed_rooms
             owner = next(
                 (
                     r.room_id
@@ -931,8 +939,14 @@ class RoomCoordinator:
                 ),
                 None,
             )
+            return owner, owner is not None and owner in self._armed_rooms
+
+    def _publish_payload(self, dev: DanfossDevice, payload: Mapping[str, Any]) -> None:
+        addr = normalize_address(dev.id)
+        owner, armed = self._owner_armed(addr)
+        with self._lock:
             friendly = self._addr_to_friendly.get(addr, dev.name)
-        if owner is None or owner not in armed:
+        if not armed:
             # Last guard: a room disarmed while a job or a tick was running gets no further /set.
             _LOGGER.info(
                 "room coordinator: /set to %s dropped, its room %s is not armed", friendly, owner
@@ -1185,6 +1199,8 @@ class RoomCoordinator:
                     return HEAD_APPLIED, None
                 if self._stopping.is_set():
                     return HEAD_UNREACHABLE, "coordinator stopping"
+                if not self._owner_armed(addr)[1]:
+                    return HEAD_UNREACHABLE, "room disarmed during the job: write dropped"
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if self._state_seq.get(addr, 0) > baseline and cur is not None:
@@ -2010,6 +2026,30 @@ class RoomCoordinator:
                 "option allow_runtime_arming, or list the room in armed_rooms)"
             )
 
+    def _holiday_joins(self, room_ids: Iterable[str], wall: datetime) -> dict[str, list[str]]:
+        """Holidays inside their window that each room will be put on at the next pass.
+
+        Mirrors :meth:`_reconcile_holidays`: a room listed in a current holiday and not yet in its
+        ``saved_modes`` receives the holiday setpoint (only with ``enable_holidays``). Caller
+        holds the lock.
+        """
+        if not self._enable_holidays:
+            return {}
+        wanted = set(room_ids)
+        out: dict[str, list[str]] = {}
+        for hol in self._store.holidays():
+            try:
+                start_dt = parse_iso_datetime(hol.start, default_tz=wall.tzinfo)
+                end_dt = parse_iso_datetime(hol.end, default_tz=wall.tzinfo)
+            except HolidayValidationError:
+                continue
+            if not start_dt <= wall < end_dt:
+                continue
+            for rid in hol.room_ids:
+                if rid in wanted and not (hol.active and rid in hol.saved_modes):
+                    out.setdefault(rid, []).append(hol.holiday_id)
+        return {rid: sorted(hids) for rid, hids in sorted(out.items())}
+
     def _apply_arm(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Arm existing rooms at run time (persisted); all or nothing. Caller holds the lock."""
         self._check_runtime_arming_allowed("room/arm")
@@ -2028,11 +2068,19 @@ class RoomCoordinator:
                 _LOGGER.info(
                     "room coordinator: room %s already armed (%s)", rid, self._armed_source(rid)
                 )
+        joins = self._holiday_joins(room_ids, self._wall_now())
+        if joins:
+            _LOGGER.info(
+                "room coordinator: armed room(s) join a running holiday at the next pass: %s",
+                joins,
+            )
         return {
             "room_ids": room_ids,
             "armed": added,
             "unchanged": [rid for rid in room_ids if rid not in added],
             "armed_rooms": sorted(self._armed_rooms),
+            # Holiday setpoint writes that leave at the next tick (about tick_interval_s later).
+            "joins_active_holidays": joins,
         }
 
     def _apply_disarm(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2047,7 +2095,23 @@ class RoomCoordinator:
                 f"room(s) {from_option} are armed by the add-on option armed_rooms: change the "
                 "option to disarm them (nothing was disarmed)"
             )
+        on_holiday = sorted(
+            f"{rid} ({hol.holiday_id})"
+            for hol in self._store.holidays()
+            if hol.active
+            for rid in room_ids
+            if rid in hol.saved_modes and rid in self._store.armed_rooms()
+        )
+        if on_holiday:
+            # Disarmed, the room would keep the holiday setpoint on its heads and in ``desired``
+            # after the holiday ends (the end edge skips rooms that are not armed).
+            raise RoomStoreError(
+                f"room(s) {', '.join(on_holiday)} are in a running holiday: cancel the holiday "
+                "(holiday/cancel) or wait for its end before disarming (nothing was disarmed)"
+            )
         removed = self._store.disarm(room_ids)
+        if removed:
+            self._state_cv.notify_all()  # a job waiting on a confirmation stops at once
         for rid in removed:
             self._telemetry.drop_room(rid)
             self._reconcile.reset_room(rid)

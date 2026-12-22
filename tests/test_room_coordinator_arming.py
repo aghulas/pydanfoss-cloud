@@ -391,3 +391,110 @@ def test_room_armed_during_an_active_holiday_joins_it() -> None:
     back = {t for t, b in tx.sets() if b == {"programming_operation_mode": "schedule"}}
     assert back == {f"zigbee2mqtt/head_{r}{n}/set" for r in ("A", "B") for n in (1, 2)}
     assert store.get_holiday("h1").active is False
+
+
+# --- relecture : vacances en cours, visibilité au déploiement, tâche interrompue -----------------
+
+
+def _holiday_setup(clock: FakeClock, **kw: Any) -> tuple[FakeTransport, RoomCoordinator, RoomStore]:
+    store = _store()
+    tx, coord = _start(store, armed=("r1",), enable_holidays=True, clock=clock, **kw)
+    _request(
+        tx,
+        "holiday/set",
+        {
+            "holiday_id": "h1",
+            "start": "2026-12-21T08:00:00+01:00",
+            "end": "2026-12-24T18:00:00+01:00",
+            "temperature": 5.0,
+            "room_ids": ["r1", "r2"],
+        },
+    )
+    return tx, coord, store
+
+
+def test_disarm_refused_while_the_room_is_on_holiday() -> None:
+    clock = FakeClock()
+    tx, coord, store = _holiday_setup(clock)
+    _request(tx, "room/arm", {"room_ids": ["r2", "r3"]})
+    coord.tick(wall_now=clock.wall)
+    assert set(store.get_holiday("h1").saved_modes) == {"r1", "r2"}
+
+    reply = _request(tx, "room/disarm", {"room_ids": ["r3", "r2"]})
+    assert reply["status"] == "error"
+    assert "h1" in reply["error"]
+    assert "holiday/cancel" in reply["error"]
+    assert store.armed_rooms() == {"r2", "r3"}  # all or nothing: r3 stays armed too
+
+    assert _request(tx, "holiday/cancel", {"holiday_id": "h1"})["status"] == "ok"
+    assert _request(tx, "room/disarm", {"room_ids": ["r3", "r2"]})["status"] == "ok"
+    assert store.armed_rooms() == frozenset()
+
+
+def test_holidays_view_lists_the_rooms_applied() -> None:
+    clock = FakeClock()
+    tx, coord, _store = _holiday_setup(clock)
+    view = json.loads(tx.all(f"{BASE}/bridge/holidays")[-1])["h1"]
+    assert view["detail"]["rooms"] == ["r1", "r2"]
+    assert view["applied_rooms"] == ["r1"]  # r2 is not armed: not on holiday
+
+    reply = _request(tx, "room/arm", {"room_ids": ["r2", "r3"]})
+    assert reply["joins_active_holidays"] == {"r2": ["h1"]}
+    coord.tick(wall_now=clock.wall)
+    view = json.loads(tx.all(f"{BASE}/bridge/holidays")[-1])["h1"]
+    assert view["applied_rooms"] == ["r1", "r2"]
+    # Already applied: arming again announces nothing.
+    assert _request(tx, "room/arm", {"room_id": "r2"})["joins_active_holidays"] == {}
+
+
+def test_arm_reply_announces_no_holiday_when_holidays_are_off() -> None:
+    store = _store()
+    store.upsert_holiday(
+        holiday_id="h1",
+        start="2026-12-21T08:00:00+01:00",
+        end="2026-12-24T18:00:00+01:00",
+        temperature=5.0,
+        room_ids=["r1"],
+    )
+    tx, _coord = _start(store)
+    assert _request(tx, "room/arm", {"room_id": "r1"})["joins_active_holidays"] == {}
+
+
+def test_start_logs_the_rooms_joining_a_running_holiday(tmp_path: Path, caplog: Any) -> None:
+    path = tmp_path / "rooms.json"
+    store = _store(path)
+    store.upsert_holiday(
+        holiday_id="h1",
+        start="2026-12-21T08:00:00+01:00",
+        end="2026-12-24T18:00:00+01:00",
+        temperature=5.0,
+        room_ids=["r1", "r2"],
+        active=True,
+        saved_modes={"r1": "schedule"},
+    )
+    store.arm(["r2"])
+    caplog.set_level("INFO", logger="pydanfoss_cloud.room_coordinator")
+    _start(RoomStore(path).load(), armed=("r1",), enable_holidays=True)
+    joined = [r.getMessage() for r in caplog.records if "join a running holiday" in r.getMessage()]
+    assert joined
+    assert "'r2': ['h1']" in joined[0]
+    assert "r1" not in joined[0].split(":", 2)[-1]
+
+
+def test_disarm_during_a_running_job_ends_it_with_a_clear_status() -> None:
+    store = _store()
+    tx, coord = _start(store, setpoint_timeout_s=10.0, setpoint_retries=0)
+    for head in ("head_A1", "head_A2"):
+        tx.inject(
+            f"zigbee2mqtt/{head}",
+            {"min_heat_setpoint_limit": 5.0, "max_heat_setpoint_limit": 35.0},
+        )
+    _request(tx, "room/arm", {"room_id": "r1"})
+    tx.inject(f"{BASE}/bridge/request/room/set-setpoint", {"room_id": "r1", "setpoint": 20.0})
+    _request(tx, "room/disarm", {"room_id": "r1"})
+    for thread in list(coord._jobs):  # noqa: SLF001
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()  # well before the 10 s confirmation timeout
+    reply = tx.response("room/set-setpoint")
+    assert reply["job_status"] != "applied"
+    assert any("disarmed" in (h.get("detail") or "") for h in reply["heads"])

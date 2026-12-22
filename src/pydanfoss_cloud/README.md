@@ -74,8 +74,14 @@ pip install -e '.[local,mqtt]'         # development install from the repository
   `bridge/rooms` gains `armed` and `armed_source` (`option` | `runtime` | `null`). Disarming
   writes nothing to the heads (no clean-up: a held holiday setpoint, `window_open_external` or
   `load_room_mean` stays as it is) and every later `/set` to that room is dropped, including
-  one from a job already running. Holidays: a room armed while its holiday is already active
-  joins it at the next tick; exit writes go only to rooms that entered the holiday.
+  one from a job already running; a job waiting for a confirmation ends at once with
+  `room disarmed during the job`. A room on a running holiday (in its `saved_modes`) cannot be
+  disarmed: cancel the holiday or wait for its end. Holidays: a room armed while its holiday is
+  already active joins it at the next tick; exit writes go only to rooms that entered the
+  holiday. `bridge/holidays` gains `applied_rooms` (sorted `saved_modes` keys, to compare with
+  `detail.rooms`); the `room/arm` reply lists `joins_active_holidays` (`{room_id: [holiday_id]}`,
+  holiday setpoint sent at the next tick), and the start logs the armed rooms that join a running
+  holiday at the first pass.
 - **0.14.0** — `relay_z2m` (new), `relay_drive` (new), `room_coordinator`: boiler relay on
   Zigbee2MQTT (`docs/relay-zigbee2mqtt.md`). Option `relays_z2m` (list of `{"device": friendly
   name or IEEE, "rooms": [coordinator room_id], "state_key": "state", "drive": false}`) reads a relay
