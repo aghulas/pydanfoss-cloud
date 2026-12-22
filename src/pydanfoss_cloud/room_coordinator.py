@@ -11,10 +11,15 @@ own prefix** — never inside Zigbee2MQTT's namespace:
 - ``<base>/bridge/heat_demand`` (retained): rooms calling for heat (§5.7),
 - ``<base>/bridge/relay_shadow`` (retained): boiler relay shadow mode, read only
   (:mod:`pydanfoss_cloud.relay_shadow`, ``docs/relay-shadow.md``),
+- ``<base>/bridge/relays`` (retained): boiler relays paired to Zigbee2MQTT (``relays_z2m``), their
+  shadow decision and drive status (:mod:`pydanfoss_cloud.relay_z2m`,
+  :mod:`pydanfoss_cloud.relay_drive`, ``docs/relay-zigbee2mqtt.md``),
 - ``<base>/bridge/request/<action>`` -> ``<base>/bridge/response/<action>``.
 
 **All write stages are closed by default** (§7, project rule):
 - No head receives any ``/set`` unless its ``room_id`` is in ``armed_rooms`` (empty by default).
+- No boiler relay receives any ``/set`` unless ``relay_drive`` is on **and** the relay's own
+  ``drive`` flag is set in ``relays_z2m`` (both off by default).
 - Autonomous / reactive loops (Stage 3 sensor feed, Stage 5 reconciliation, Stage 6 load mean,
   Stage 7 holidays & open-window propagation) additionally require their own opt-in flag
   (all ``False`` by default).
@@ -44,6 +49,7 @@ from .bridge_daemon import (
     PahoMqttTransport,
 )
 from .decode import DanfossDevice
+from .relay_drive import DriveSettings, RelayDriver, parse_fail_state
 from .relay_shadow import (
     DEFAULT_INPUT_STALE_S,
     DEFAULT_LAG_TOLERANCE_S,
@@ -53,6 +59,15 @@ from .relay_shadow import (
     RelayRule,
     RelayShadow,
     parse_rules,
+)
+from .relay_z2m import (
+    DEFAULT_DRIVE_RULE,
+    DEFAULT_Z2M_INPUT_STALE_S,
+    DRIVE_RULE_NAME,
+    StoreRoom,
+    Z2mRelayConfig,
+    Z2mRelayShadow,
+    parse_z2m_relays,
 )
 from .room_control import (
     RECONCILE_COOLDOWN_S,
@@ -209,6 +224,11 @@ class RoomCoordinator:
         relay_shadow_input_stale_s: float = DEFAULT_INPUT_STALE_S,
         relay_shadow_lag_tolerance_s: float = DEFAULT_LAG_TOLERANCE_S,
         relay_shadow_publish_interval_s: float = DEFAULT_PUBLISH_INTERVAL_S,
+        relays_z2m: Sequence[Z2mRelayConfig] = (),
+        relay_z2m_input_stale_s: float = DEFAULT_Z2M_INPUT_STALE_S,
+        relay_drive: bool = False,
+        relay_drive_rule: RelayRule = DEFAULT_DRIVE_RULE,
+        relay_drive_settings: DriveSettings | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         wall_clock_fn: Callable[[], datetime] | None = None,
     ) -> None:
@@ -267,6 +287,36 @@ class RoomCoordinator:
         self._shadow_publish_interval_s = relay_shadow_publish_interval_s
         self._shadow_last_publish: float | None = None
         self._shadow_last_decisions: dict[str, Any] | None = None
+
+        # Boiler relays paired to Zigbee2MQTT (read on the coordinator's own source prefix, heads
+        # from the store's rooms). Read only unless the drive stage is armed: the global
+        # ``relay_drive`` switch AND the relay's own ``drive`` flag (both off by default).
+        self._z2m_relays: Z2mRelayShadow | None = None
+        self._drivers: dict[str, RelayDriver] = {}
+        self._relay_drive = relay_drive
+        self._relays_last_publish: float | None = None
+        self._relays_last_key: str | None = None
+        # Monotonic time of the last tick: after a reconnection, readings older than it are dropped.
+        self._last_tick_mono: float | None = None
+        armed_relays = [c.device for c in relays_z2m if c.drive]
+        if relay_drive and not armed_relays:
+            raise ValueError("relay_drive is on but no relay of relays_z2m has drive: true")
+        if relays_z2m:
+            if not relay_shadow:
+                raise ValueError("relays_z2m needs relay_shadow on (the drive reads its shadow)")
+            self._z2m_relays = Z2mRelayShadow(
+                relays_z2m,
+                source=self._source,
+                rules=relay_shadow_rules,
+                drive_rule=relay_drive_rule,
+                input_stale_s=relay_z2m_input_stale_s,
+                lag_tolerance_s=relay_shadow_lag_tolerance_s,
+            )
+            settings = relay_drive_settings or DriveSettings()
+            for cfg in relays_z2m:
+                self._drivers[cfg.device] = RelayDriver(
+                    armed=bool(relay_drive and cfg.drive), settings=settings
+                )
 
         # normalized address -> reported device / friendly mapping / optional schedule_<day>
         self._fleet: dict[str, DanfossDevice] = {}
@@ -407,6 +457,8 @@ class RoomCoordinator:
             self.republish()
 
         self._tick_relay_shadow(mono, wall)
+        self._tick_relays_z2m(mono, wall)
+        self._last_tick_mono = mono
 
         return {
             "telemetry_writes": len(telemetry_writes),
@@ -441,6 +493,85 @@ class RoomCoordinator:
         self._shadow_last_decisions = decisions
         self._tx.publish(f"{self._base}/bridge/relay_shadow", json.dumps(payload), retain=True)
 
+    # --- boiler relays on Zigbee2MQTT: shadow + drive (closed by default) ---------------------
+
+    def _tick_relays_z2m(self, mono: float, wall: datetime) -> None:
+        """Evaluate the Zigbee2MQTT relays, step their drivers, send what an ARMED driver asks,
+        and publish ``<base>/bridge/relays`` on change or at the shadow publish interval."""
+        if self._z2m_relays is None:
+            return
+        with self._lock:
+            # Only rooms on this prefix: a room elsewhere is unknown to the relay, never idle.
+            rooms = [
+                StoreRoom(r.room_id, r.name, tuple(r.members))
+                for r in self._store.rooms()
+                if r.prefix.rstrip("/") == self._source
+            ]
+        payload = self._z2m_relays.evaluate_rooms(rooms, mono, wall.timestamp())
+        connected = self._transport_connected()
+        source_online = self._z2m_relays.source_online
+        any_armed = False
+        for relay_id, entry in payload["relays"].items():
+            driver = self._drivers[relay_id]
+            relay = self._z2m_relays.relay_input(relay_id)
+            wanted = entry["wanted"]
+            commands = driver.step(
+                mono,
+                wanted=wanted.get(DRIVE_RULE_NAME),
+                baseline=wanted.get("baseline"),
+                reported=relay.reported,
+                present=relay.present,
+                available=relay.available,
+                source_online=source_online,
+                connected=connected,
+                relay_seen_at=relay.seen_at,
+                wall_ts=wall.timestamp(),
+            )
+            if driver.armed:
+                any_armed = True
+                for state in commands:
+                    self._publish_relay_command(relay, state)
+            entry["drive"] = driver.status()
+        payload["mode"] = "drive" if any_armed else "shadow"
+        payload["writes"] = "relay" if any_armed else "none"
+        payload["drive_enabled"] = self._relay_drive
+
+        key = json.dumps(
+            {
+                rid: (
+                    r.get("reported"),
+                    r.get("wanted"),
+                    r.get("unknown_reason"),
+                    {k: v for k, v in r["drive"].items() if k not in ("pending", "unknown_for_s")},
+                )
+                for rid, r in payload["relays"].items()
+            },
+            sort_keys=True,
+        )
+        due = (
+            self._relays_last_publish is None
+            or mono - self._relays_last_publish >= self._shadow_publish_interval_s
+            or key != self._relays_last_key
+        )
+        if not due:
+            return
+        self._relays_last_publish = mono
+        self._relays_last_key = key
+        self._tx.publish(f"{self._base}/bridge/relays", json.dumps(payload), retain=True)
+
+    def _publish_relay_command(self, relay: Any, state: bool) -> None:
+        """The ONLY code that commands a boiler relay: ``<source>/<relay>/set`` then a read of the
+        state (``/get``) so that the confirmation is the relay's own report. Reached only from an
+        armed driver (``relay_drive`` on and the relay's ``drive`` flag set)."""
+        if relay.friendly is None:
+            return
+        key = relay.state_key
+        value: Any = state if key == "relay_on" else ("ON" if state else "OFF")
+        topic = f"{self._source}/{relay.friendly}"
+        _LOGGER.warning("boiler relay %s: command %s", relay.friendly, "ON" if state else "OFF")
+        self._tx.publish(f"{topic}/set", json.dumps({key: value}), retain=False)
+        self._tx.publish(f"{topic}/get", json.dumps({key: ""}), retain=False)
+
     # --- source (Zigbee2MQTT) ingestion ---------------------------------------------------------
 
     def _on_source_message(self, topic: str, raw: str | bytes) -> None:
@@ -450,6 +581,8 @@ class RoomCoordinator:
         suffix = topic[len(prefix) :]
         if self._shadow is not None and self._shadow_source == self._source:
             self._shadow.ingest(suffix, raw, self._now())
+        if self._z2m_relays is not None:
+            self._z2m_relays.ingest(suffix, raw, self._now())
         if suffix == "bridge/devices":
             self._ingest_devices(raw)
             return
@@ -645,6 +778,13 @@ class RoomCoordinator:
         """
         _LOGGER.info("room coordinator: broker reconnected, republishing the full state")
         self._tx.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
+        if self._z2m_relays is not None:
+            # Messages may have been lost meanwhile: inputs are unknown until reported again, and
+            # an armed relay gets its commanded state again (design §5.3).
+            self._z2m_relays.invalidate_inputs(before=self._last_tick_mono)
+            for driver in self._drivers.values():
+                driver.request_resend()
+            self._relays_last_publish = None
         self.republish(force=True)
 
     def _publish_retained_if_changed(
@@ -1881,6 +2021,30 @@ class CoordinatorConfig:
     relay_shadow_variants: tuple[RelayRule, ...] = DEFAULT_RULES
     relay_shadow_input_stale_s: float = DEFAULT_INPUT_STALE_S
     relay_shadow_lag_tolerance_s: float = DEFAULT_LAG_TOLERANCE_S
+    # Boiler relays on Zigbee2MQTT (read only), and their drive stage, CLOSED BY DEFAULT.
+    relays_z2m: tuple[Z2mRelayConfig, ...] = ()
+    relay_z2m_input_stale_s: float = DEFAULT_Z2M_INPUT_STALE_S
+    relay_drive: bool = False
+    relay_drive_rule: RelayRule = DEFAULT_DRIVE_RULE
+    relay_drive_settings: DriveSettings = field(default_factory=DriveSettings)
+
+
+def parse_drive_rule(raw: Any) -> RelayRule:
+    """The ``relay_drive_rule`` option (object or JSON text) -> the drive rule; default §4.3."""
+    if raw in (None, "", {}):
+        return DEFAULT_DRIVE_RULE
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if not isinstance(raw, Mapping):
+        raise ValueError("relay_drive_rule must be an object")
+    item = {k: v for k, v in raw.items() if k != "name"}
+    defaults = DEFAULT_DRIVE_RULE.as_dict()
+    merged = {**defaults, **item, "name": "x"}
+    unknown = set(item) - set(defaults)
+    if unknown:
+        raise ValueError(f"relay_drive_rule: unknown key(s) {sorted(unknown)}")
+    rule = parse_rules([merged])[1]
+    return RelayRule(DRIVE_RULE_NAME, **rule.as_dict())
 
 
 def _parse_bool(value: Any, default: bool = False) -> bool:
@@ -2046,7 +2210,54 @@ def load_coordinator_config(
                 DEFAULT_LAG_TOLERANCE_S,
             )
         ),
+        relays_z2m=parse_z2m_relays(_pick("relays_z2m", "relays_z2m", "DANFOSS_RELAYS_Z2M", None)),
+        relay_z2m_input_stale_s=float(
+            _pick(
+                "relay_z2m_input_stale_s",
+                "relay_z2m_input_stale_s",
+                "DANFOSS_RELAY_Z2M_INPUT_STALE_S",
+                DEFAULT_Z2M_INPUT_STALE_S,
+            )
+        ),
+        # The drive switch has no CLI flag on purpose: options.json or the environment only.
+        relay_drive=_parse_bool(
+            _pick("relay_drive", "relay_drive", "DANFOSS_RELAY_DRIVE", False), default=False
+        ),
+        relay_drive_rule=parse_drive_rule(
+            _pick("relay_drive_rule", "relay_drive_rule", "DANFOSS_RELAY_DRIVE_RULE", None)
+        ),
+        relay_drive_settings=_load_drive_settings(_pick),
     )
+
+
+_DRIVE_NUMBER_OPTIONS: tuple[tuple[str, type], ...] = (
+    ("fail_delay_s", float),
+    ("min_switch_interval_s", float),
+    ("max_switches_per_hour", int),
+    ("confirm_timeout_s", float),
+    ("retries", int),
+    ("keepalive_s", float),
+)
+
+
+def _load_drive_settings(pick: Callable[[str, str, str, Any], Any]) -> DriveSettings:
+    """``relay_drive_<name>`` options / ``DANFOSS_RELAY_DRIVE_<NAME>`` env vars -> settings."""
+    defaults = DriveSettings()
+    values: dict[str, Any] = {
+        "fail_state": parse_fail_state(
+            pick(
+                "relay_drive_fail_state",
+                "relay_drive_fail_state",
+                "DANFOSS_RELAY_DRIVE_FAIL_STATE",
+                None,
+            )
+        )
+    }
+    for name, kind in _DRIVE_NUMBER_OPTIONS:
+        opt = f"relay_drive_{name}"
+        raw = pick(opt, opt, f"DANFOSS_{opt.upper()}", getattr(defaults, name))
+        values[name] = kind(raw)
+    return DriveSettings(**values)
 
 
 def _parse_armed_rooms(value: Any) -> tuple[str, ...]:
@@ -2177,6 +2388,11 @@ def run_coordinator(
         relay_shadow_rules=config.relay_shadow_variants,
         relay_shadow_input_stale_s=config.relay_shadow_input_stale_s,
         relay_shadow_lag_tolerance_s=config.relay_shadow_lag_tolerance_s,
+        relays_z2m=config.relays_z2m,
+        relay_z2m_input_stale_s=config.relay_z2m_input_stale_s,
+        relay_drive=config.relay_drive,
+        relay_drive_rule=config.relay_drive_rule,
+        relay_drive_settings=config.relay_drive_settings,
     )
     coordinator.start()
 
@@ -2221,6 +2437,18 @@ def main(argv: list[str] | None = None) -> int:
             "never writes a relay)",
             config.relay_shadow_source,
             config.base_topic,
+        )
+    for relay in config.relays_z2m:
+        armed = config.relay_drive and relay.drive
+        log = _LOGGER.warning if armed else _LOGGER.info
+        log(
+            "boiler relay %s on %s (rooms %s): %s",
+            relay.device,
+            config.source_prefix,
+            ", ".join(relay.rooms),
+            "drive ARMED, the coordinator commands it"
+            if armed
+            else "read only (shadow), never commanded",
         )
     if args.dry_run:
         return 0

@@ -62,6 +62,21 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.14.0** — `relay_z2m` (new), `relay_drive` (new), `room_coordinator`: boiler relay on
+  Zigbee2MQTT (`docs/relay-zigbee2mqtt.md`). Option `relays_z2m` (list of `{"device": friendly
+  name or IEEE, "rooms": [coordinator room_id], "state_key": "state", "drive": false}`) reads a relay
+  Zigbee2MQTT has no definition for: identified by configuration only, state parsed tolerantly
+  (`state`, a single `state_<ep>`, `relay_on`; anything else unknown), never aged (availability
+  decides), heads from the store's rooms on the coordinator's prefix, `heat_required` stale after
+  2 h (`relay_z2m_input_stale_s`). New retained `bridge/relays` (shadow decision per rule plus the
+  `drive` rule, drive status, alarms). Drive stage **closed by default**: commands only with
+  `relay_drive: true` **and** the relay's `"drive": true`; fail state ON after 30 min of unknown
+  demand, minimal delay and hourly cap on switches away from it, `/get` read-back with one retry then
+  alarm, keep-alive every 15 min and re-send on start, broker reconnection and Zigbee2MQTT back
+  online, alarm on changes it did not command. Options `relay_drive_rule`, `relay_drive_fail_state`,
+  `relay_drive_fail_delay_s`, `relay_drive_min_switch_interval_s`,
+  `relay_drive_max_switches_per_hour`, `relay_drive_confirm_timeout_s`, `relay_drive_retries`,
+  `relay_drive_keepalive_s`. The `danfoss2mqtt` shadow (`bridge/relay_shadow`) is unchanged.
 - **0.13.0** — `firmware` (new) and `bridge_daemon`: read-only firmware tracking. Option
   `firmware_interval` (s, 43200 by default, floor 3600, `0` = off; CLI `--firmware-interval`, env
   `DANFOSS_FIRMWARE_INTERVAL`). Per gateway and per pass: `m.thing.firmware.upgrade.info.get`,
