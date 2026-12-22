@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **0.15.0 (unreleased)** — `room_coordinator` / `room_store`: arm and disarm a room **without
+- **0.15.0** — `room_coordinator` / `room_store`: arm and disarm a room **without
   restarting** the add-on. New requests `<base>/bridge/request/room/arm` and `room/disarm`,
   `{"room_id": ...}` or `{"room_ids": [...]}` (a batch is one request, all or nothing), with
   `transaction` deduplication. Closed by default: option `allow_runtime_arming` (CLI
