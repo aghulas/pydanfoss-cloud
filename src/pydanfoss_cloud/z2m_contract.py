@@ -20,7 +20,9 @@ from .decode import DanfossDevice
 # Known Danfoss models across Zigbee2MQTT and Tuya path 1a.
 HEAD_MODELS = frozenset({"014G2461", "03wvrwpv", "Ally eTRV"})
 SENSOR_MODELS = frozenset({"014G2480", "mxzo5rhf"})
-RELAY_MODELS = frozenset({"014G2400", "ypieax1h", "Ally Boiler Relay"})
+# The boiler relay's Danfoss code number is 014G2479. 014G2400 is the Ally Gateway's, kept as an
+# alias: early captures used it for the relay, and bridges in service still publish it.
+RELAY_MODELS = frozenset({"014G2479", "014G2400", "ypieax1h", "Ally Boiler Relay"})
 
 
 def clean_friendly_name(name: str, fallback: str = "") -> str:
