@@ -257,6 +257,9 @@ def build_holidays_view(
             "name": hol.name,
             "active": hol.active,
             "scheduled": scheduled,
+            # Rooms the holiday was actually applied to (``saved_modes``): compare with
+            # ``detail.rooms`` to see which armed rooms still have to join it.
+            "applied_rooms": sorted(hol.saved_modes),
             "detail": {
                 "start": hol.start,
                 "end": hol.end,

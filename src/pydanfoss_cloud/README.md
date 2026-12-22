@@ -62,6 +62,26 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.15.0** — `room_coordinator` / `room_store`: arm and disarm a room **without
+  restarting** the add-on. New requests `<base>/bridge/request/room/arm` and `room/disarm`,
+  `{"room_id": ...}` or `{"room_ids": [...]}` (a batch is one request, all or nothing), with
+  `transaction` deduplication. Closed by default: option `allow_runtime_arming` (CLI
+  `--allow-runtime-arming`, env `DANFOSS_ALLOW_RUNTIME_ARMING`), `false` answers
+  `status: "closed"` and ignores armings already persisted. Effective armed set =
+  `armed_rooms` ∪ runtime armings; runtime armings are persisted in the room store
+  (`armed_rooms` key) and survive a restart; `room/delete` drops them. An unknown room is
+  refused; a room armed by the option cannot be disarmed by a request (change the option).
+  `bridge/rooms` gains `armed` and `armed_source` (`option` | `runtime` | `null`). Disarming
+  writes nothing to the heads (no clean-up: a held holiday setpoint, `window_open_external` or
+  `load_room_mean` stays as it is) and every later `/set` to that room is dropped, including
+  one from a job already running; a job waiting for a confirmation ends at once with
+  `room disarmed during the job`. A room on a running holiday (in its `saved_modes`) cannot be
+  disarmed: cancel the holiday or wait for its end. Holidays: a room armed while its holiday is
+  already active joins it at the next tick; exit writes go only to rooms that entered the
+  holiday. `bridge/holidays` gains `applied_rooms` (sorted `saved_modes` keys, to compare with
+  `detail.rooms`); the `room/arm` reply lists `joins_active_holidays` (`{room_id: [holiday_id]}`,
+  holiday setpoint sent at the next tick), and the start logs the armed rooms that join a running
+  holiday at the first pass.
 - **0.14.0** — `relay_z2m` (new), `relay_drive` (new), `room_coordinator`: boiler relay on
   Zigbee2MQTT (`docs/relay-zigbee2mqtt.md`). Option `relays_z2m` (list of `{"device": friendly
   name or IEEE, "rooms": [coordinator room_id], "state_key": "state", "drive": false}`) reads a relay
