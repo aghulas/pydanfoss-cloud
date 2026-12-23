@@ -14,10 +14,12 @@ reads such a relay all the same, **read only**:
 - its linked rooms are **coordinator rooms** (``room_id`` of the store), listed in the
   configuration; a room's heads are the store's members, read on the same Zigbee2MQTT prefix;
 - freshness follows Zigbee2MQTT, not ``danfoss2mqtt``: a generic on/off device reports its state
-  on change only, so the relay's last reported state does not age (it becomes unknown when the
-  relay goes ``offline`` in Zigbee2MQTT's availability, or after a broker reconnection that may
-  have hidden a change); a head's ``heat_required`` ages after ``input_stale_s`` (2 h by default,
-  design §4.3).
+  on change at best, so the relay's last reported state does not age. It becomes unknown when the
+  relay goes ``offline`` in Zigbee2MQTT's availability (if enabled there), or after a broker
+  reconnection that may have hidden a change. The ``014G2479`` refuses to configure even the report
+  on change: its last known state may be out of date until it is read again
+  (``docs/relay-zigbee2mqtt.md``). A head's ``heat_required`` ages after ``input_stale_s`` (2 h by
+  default, design §4.3).
 
 The decision and the statistics are those of :class:`~pydanfoss_cloud.relay_shadow.RelayShadow`
 (same rules, same payload per relay, ``resolved_by: "store"``). Like it, this module has no
@@ -245,6 +247,10 @@ class Z2mRelayShadow(RelayShadow):
         self._configs: dict[str, Z2mRelayConfig] = {c.device: c for c in relays}
         self._store_rooms: dict[str, StoreRoom] = {}
         self._state_keys: dict[str, str] = {}  # relay device -> key its state was last read from
+        # Last state / availability of names ``bridge/devices`` has not listed (yet), with their
+        # reception time: retained messages come in no guaranteed order at subscription.
+        self._early_states: dict[str, tuple[str, float]] = {}
+        self._early_availability: dict[str, tuple[str, float]] = {}
 
     @property
     def relays(self) -> tuple[Z2mRelayConfig, ...]:
@@ -303,10 +309,29 @@ class Z2mRelayShadow(RelayShadow):
             by_friendly[friendly] = key
         self._devices = devices
         self._by_friendly = by_friendly
+        self._apply_early_messages()
+
+    def _apply_early_messages(self) -> None:
+        """Apply what came before the device list, then drop it (names not listed included)."""
+        states, self._early_states = self._early_states, {}
+        availability, self._early_availability = self._early_availability, {}
+        for friendly, (text, seen_at) in states.items():
+            if friendly in self._by_friendly:
+                self._ingest_state(friendly, text, seen_at)
+        for friendly, (text, seen_at) in availability.items():
+            if friendly in self._by_friendly:
+                self._ingest_availability(friendly, text, seen_at)
+
+    def _ingest_availability(self, friendly: str, text: str, now: float) -> None:
+        if self._entry(friendly) is None:
+            self._early_availability[friendly] = (text, now)
+            return
+        super()._ingest_availability(friendly, text, now)
 
     def _ingest_state(self, friendly: str, text: str, now: float) -> None:
         entry = self._entry(friendly)
         if entry is None:
+            self._early_states[friendly] = (text, now)
             return
         try:
             payload = json.loads(text)
@@ -346,6 +371,9 @@ class Z2mRelayShadow(RelayShadow):
         kept. The decision is then unknown, never "no demand".
         """
         with self._lock:
+            for early in (self._early_states, self._early_availability):
+                for name in [n for n, (_t, at) in early.items() if before is None or at < before]:
+                    del early[name]
             for item in self._devices.values():
                 if before is not None and item.seen_at is not None and item.seen_at >= before:
                     continue
@@ -394,7 +422,7 @@ class Z2mRelayShadow(RelayShadow):
 
     def _relay_real(self, relay: _Device | None, now: float) -> tuple[bool | None, str | None]:
         """The relay's reported state. It does not age (a generic on/off device reports on change
-        only); it is unknown when never reported, and offline per Zigbee2MQTT's availability."""
+        at best); it is unknown when never reported, and offline per Zigbee2MQTT's availability."""
         if relay is None or relay.dev.relay_on is None:
             return None, UNKNOWN_RELAY_STATE
         if relay.available is False or not relay.dev.online:

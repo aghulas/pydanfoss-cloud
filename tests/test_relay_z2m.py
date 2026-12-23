@@ -30,7 +30,7 @@ from pydanfoss_cloud.room_coordinator import (
     load_coordinator_config,
     parse_drive_rule,
 )
-from pydanfoss_cloud.room_store import RoomStore
+from pydanfoss_cloud.room_store import RoomStore, normalize_address
 
 RELAY_IEEE = "0x00000000000000aa"
 HEAD_1 = "0x0000000000000001"
@@ -509,3 +509,141 @@ def test_config_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("DANFOSS_RELAY_DRIVE_FAIL_STATE", "maybe")
     with pytest.raises(ValueError):
         load_coordinator_config(Namespace(options=None))
+
+
+# --- start and reconnection: the retained relay state must survive --------------------------------
+
+
+def _restartable(
+    *, generation: int | None
+) -> tuple[FakeTransport, RoomCoordinator, dict[str, float]]:
+    """A coordinator on a moving clock; ``generation`` as the paho transport counts connections."""
+    tx = FakeTransport()
+    if generation is not None:
+        tx.connect_generation = generation  # type: ignore[attr-defined]
+    clock = {"t": 100.0}
+    coord = RoomCoordinator(
+        tx,
+        _store(),
+        tick_interval_s=15,
+        monotonic_fn=lambda: clock["t"],
+        relays_z2m=(Z2mRelayConfig("Relay Z", ("room_a", "room_b")),),
+    )
+    coord._tick_loop = lambda: None  # type: ignore[method-assign]  # ticks driven by the test
+    return tx, coord, clock
+
+
+def _reported(tx: FakeTransport) -> Any:
+    return _bridge_relays(tx)["relays"]["Relay Z"]["reported"]
+
+
+@pytest.mark.parametrize("generation", [0, None])
+def test_first_connection_after_start_keeps_the_retained_state(
+    generation: int | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The broker accepts the connection only after ``start()``: not a reconnection.
+
+    ``None``: a transport without a connection counter (``connected`` edge only).
+    """
+    caplog.set_level("INFO")
+    tx, coord, clock = _restartable(generation=generation)
+    tx.connected = False
+    coord.start()
+    clock["t"] += 1
+    tx.connected = True
+    if generation is not None:
+        tx.connect_generation = 1  # type: ignore[attr-defined]
+    _feed_z2m(tx, "OFF", {})
+    before = sum(t == "danfoss-rooms/bridge/rooms" for t, _p, _r in tx.published)
+    clock["t"] += 14
+    coord.tick()
+    assert _reported(tx) == "OFF"
+    # What was sent before the connection may be lost: the full state is still sent again.
+    assert sum(t == "danfoss-rooms/bridge/rooms" for t, _p, _r in tx.published) == before + 1
+    if generation is not None:
+        assert "reconnected" not in caplog.text
+
+
+def test_reconnection_before_the_first_tick_keeps_the_redelivered_state() -> None:
+    tx, coord, clock = _restartable(generation=0)
+    coord.start()
+    clock["t"] += 5
+    tx.connect_generation = 2  # type: ignore[attr-defined]  # connected, lost, connected again
+    _feed_z2m(tx, "OFF", {})
+    clock["t"] += 10
+    coord.tick()
+    assert _reported(tx) == "OFF"
+
+
+@pytest.mark.parametrize("redelivered", [True, False])
+def test_real_reconnection_forgets_the_state_unless_redelivered(redelivered: bool) -> None:
+    tx, coord, clock = _restartable(generation=1)
+    coord.start()
+    _feed_z2m(tx, "OFF", {})
+    clock["t"] += 15
+    coord.tick()
+    assert _reported(tx) == "OFF"
+    clock["t"] += 5
+    tx.connect_generation = 2  # type: ignore[attr-defined]
+    if redelivered:
+        tx.inject("zigbee2mqtt/Relay Z", {"state": "ON"})
+    clock["t"] += 10
+    coord.tick()
+    assert _reported(tx) == ("ON" if redelivered else None)
+
+
+def test_retained_state_received_before_the_device_list_is_kept() -> None:
+    """Retained messages come in no guaranteed order: the state may precede ``bridge/devices``."""
+    cfg = Z2mRelayConfig("Relay Z", ("room_a", "room_b", "room_c"))
+    sh = Z2mRelayShadow([cfg], input_stale_s=7200)
+    sh.ingest("Relay Z", json.dumps({"state": "ON"}), 1)
+    sh.ingest("Relay Z", json.dumps({"state": "OFF"}), 2)
+    sh.ingest("Head 1", json.dumps({"heat_required": True}), 2)
+    sh.ingest("Unknown plug", json.dumps({"state": "ON"}), 2)
+    assert _relay(sh, now=3)["reported"] is None
+    sh.ingest("bridge/devices", json.dumps(DEVICES), 4)
+    relay = _relay(sh, now=5)
+    assert relay["reported"] == "OFF" and relay["wanted"]["baseline"] is True
+    assert sh.relay_input("Relay Z").seen_at == 2  # when received, not when the list came
+    # Applied once: a later list does not bring the early state back over a newer one.
+    sh.ingest("Relay Z", json.dumps({"state": "ON"}), 6)
+    sh.ingest("bridge/devices", json.dumps(DEVICES), 7)
+    assert _relay(sh, now=8)["reported"] == "ON"
+
+
+def test_availability_received_before_the_device_list_is_kept() -> None:
+    sh = Z2mRelayShadow([Z2mRelayConfig("Relay Z", ("room_a",))])
+    sh.ingest("Relay Z/availability", json.dumps({"state": "offline"}), 1)
+    sh.ingest("Relay Z", json.dumps({"state": "ON"}), 1)
+    sh.ingest("bridge/devices", json.dumps(DEVICES), 2)
+    relay = _relay(sh, now=3)
+    assert relay["reported"] is None and relay["unknown_reason"] == "relay_offline"
+
+
+def test_early_state_is_forgotten_by_a_reconnection_too() -> None:
+    sh = Z2mRelayShadow([Z2mRelayConfig("Relay Z", ("room_a",))])
+    sh.ingest("Relay Z", json.dumps({"state": "ON"}), 1)
+    sh.invalidate_inputs(before=5)
+    sh.ingest("bridge/devices", json.dumps(DEVICES), 6)
+    assert _relay(sh, now=7)["reported"] is None
+
+
+# --- the relay as Zigbee2MQTT interviews it: Danfoss BRL01, generated definition ------------------
+
+
+def test_interviewed_relay_never_enters_the_fleet_nor_counts_as_a_head() -> None:
+    entry = _generic_relay()
+    entry.update(supported=False, manufacturer="Danfoss", model_id="BRL01")
+    entry["definition"].update(vendor="Danfoss", model="BRL01", source="generated")
+    devices = [entry if d["friendly_name"] == "Relay Z" else d for d in DEVICES]
+    tx, coord = _coordinator()
+    coord.start()
+    tx.inject("zigbee2mqtt/bridge/devices", devices)
+    tx.inject("zigbee2mqtt/Relay Z", {"state": "OFF"})
+    assert set(coord._fleet) == {normalize_address(h) for h in (HEAD_1, HEAD_2, HEAD_3)}
+    coord.tick(now=0)
+    assert _reported(tx) == "OFF"
+    # Not configured: ignored by the shadow too, never read as a head.
+    sh = Z2mRelayShadow([Z2mRelayConfig("Other", ("room_a",))])
+    sh.ingest("bridge/devices", json.dumps(devices), 0)
+    assert normalize_address(RELAY_IEEE) not in sh._devices

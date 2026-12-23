@@ -407,6 +407,9 @@ class RoomCoordinator:
                     runtime_armed,
                 )
         self._tx.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
+        # Reference for a reconnection seen by the first tick, set before subscribing: without it
+        # that tick would forget every input, the retained states just delivered included.
+        self._last_tick_mono = self._now()
         self._tx.subscribe(f"{self._source}/#", self._on_source_message)
         if self._shadow is not None and self._shadow_source != self._source:
             self._tx.subscribe(f"{self._shadow_source}/#", self._on_shadow_message)
@@ -816,9 +819,14 @@ class RoomCoordinator:
 
         A transport exposing ``connect_generation`` (count of successful connections) catches an
         outage shorter than a tick; otherwise a ``connected`` False -> True edge between two ticks.
+
+        The transport connects in the background: the broker may accept the FIRST connection only
+        after ``start()``. The full state is then sent again too (what was published before may be
+        lost), but nothing was missed, so no input is forgotten.
         """
         connected = self._transport_connected()
         generation = self._transport_generation()
+        first = self._connect_generation == 0 and generation == 1
         if generation is not None:
             reconnected = generation != self._connect_generation and connected is not False
             if reconnected:
@@ -827,7 +835,12 @@ class RoomCoordinator:
             reconnected = connected is True and self._was_connected is False
         if connected is not None:
             self._was_connected = connected
-        if reconnected:
+        if reconnected and first:
+            _LOGGER.info("room coordinator: broker connected, publishing the full state")
+            self._tx.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
+            self._relays_last_publish = None
+            self.republish(force=True)
+        elif reconnected:
             self.on_broker_reconnect()
         return reconnected
 
