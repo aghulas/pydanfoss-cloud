@@ -354,16 +354,18 @@ class RelayShadow:
             elif suffix.startswith("bridge/"):
                 return
             elif suffix.endswith("/availability"):
-                friendly = suffix[: -len("/availability")]
-                entry = self._entry(friendly)
-                if entry is not None:
-                    entry.available = _parse_online(text)
+                self._ingest_availability(suffix[: -len("/availability")], text, now)
             elif "/" not in suffix:
                 self._ingest_state(suffix, text, now)
 
     def _entry(self, friendly: str) -> _Device | None:
         key = self._by_friendly.get(friendly)
         return self._devices.get(key) if key else None
+
+    def _ingest_availability(self, friendly: str, text: str, now: float) -> None:
+        entry = self._entry(friendly)
+        if entry is not None:
+            entry.available = _parse_online(text)
 
     def _ingest_devices(self, text: str) -> None:
         try:

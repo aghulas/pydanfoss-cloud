@@ -335,3 +335,28 @@ def test_window_open_internal_is_published_as_zigbee2mqtt_text() -> None:
     head = _sample_head()
     decode_z2m_state(head, {"window_open_internal": "open"}, online=True)
     assert head.window_open is True
+
+
+def test_interviewed_boiler_relay_brl01_is_a_relay() -> None:
+    """The 014G2479 as Zigbee2MQTT interviews it: model ``BRL01``, generated definition."""
+    entry = {
+        "friendly_name": "Boiler relay",
+        "ieee_address": "0x00000000000000aa",
+        "type": "Router",
+        "supported": False,
+        "manufacturer": "Danfoss",
+        "model_id": "BRL01",
+        "definition": {
+            "vendor": "Danfoss",
+            "model": "BRL01",
+            "description": "Automatically generated definition",
+            "source": "generated",
+            "exposes": [{"type": "switch", "features": [{"property": "state"}]}],
+        },
+    }
+    assert classify_z2m_descriptor(entry) == "relay"
+    assert classify_z2m_descriptor({**entry, "definition": None}) == "relay"  # model_id only
+    dev = decode_z2m_descriptor(entry)
+    assert dev is not None and dev.is_relay and not dev.is_head
+    decode_z2m_state(dev, {"state": "ON", "linkquality": 48})
+    assert dev.relay_on is True

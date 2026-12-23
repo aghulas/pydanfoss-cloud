@@ -21,8 +21,9 @@ from .decode import DanfossDevice
 HEAD_MODELS = frozenset({"014G2461", "03wvrwpv", "Ally eTRV"})
 SENSOR_MODELS = frozenset({"014G2480", "mxzo5rhf"})
 # The boiler relay's Danfoss code number is 014G2479. 014G2400 is the Ally Gateway's, kept as an
-# alias: early captures used it for the relay, and bridges in service still publish it.
-RELAY_MODELS = frozenset({"014G2479", "014G2400", "ypieax1h", "Ally Boiler Relay"})
+# alias: early captures used it for the relay, and bridges in service still publish it. BRL01 is the
+# Zigbee model id the relay itself reports, hence its model in Zigbee2MQTT's generated definition.
+RELAY_MODELS = frozenset({"014G2479", "014G2400", "BRL01", "ypieax1h", "Ally Boiler Relay"})
 
 
 def clean_friendly_name(name: str, fallback: str = "") -> str:
