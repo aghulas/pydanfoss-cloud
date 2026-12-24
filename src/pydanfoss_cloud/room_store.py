@@ -299,6 +299,18 @@ class RoomStore:
         self.save()
         return room
 
+    def set_home(self, room_ids: Iterable[str], home_id: str | None) -> list[CoordinatorRoom]:
+        """Record the home (building) existing rooms belong to; all or nothing.
+
+        A label only: it changes nothing else in the room and writes nothing to a head.
+        """
+        ids = self._clean_ids(room_ids)
+        rooms = [replace(self.get(rid), home_id=home_id) for rid in ids]  # raise if unknown
+        for room in rooms:
+            self._rooms[room.room_id] = room
+        self.save()
+        return rooms
+
     def set_members(self, room_id: str, members: Iterable[str]) -> CoordinatorRoom:
         room = self.get(room_id)
         member_tuple = self._clean_members(members)

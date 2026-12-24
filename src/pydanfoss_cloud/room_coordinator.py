@@ -132,6 +132,7 @@ _ROOM_STORE_ACTIONS = frozenset(
         "room/rename",
         "room/set-members",
         "room/set-sensor",
+        "room/set-home",
         "room/delete",
         "room/arm",
         "room/disarm",
@@ -191,6 +192,21 @@ def _extract_room_ids(payload: Mapping[str, Any]) -> list[str]:
             raise RoomStoreError("room_ids must be a non-empty list")
         return [str(r).strip() for r in raw if str(r).strip()]
     return [_extract_room_id(payload)]
+
+
+def _extract_home_id(payload: Mapping[str, Any]) -> str | None:
+    """``home_id`` of a ``room/set-home`` request; an explicit ``null`` clears it.
+
+    A missing or blank value is refused, so an incomplete request never clears a home.
+    """
+    if "home_id" not in payload:
+        raise RoomStoreError("home_id is required (null clears it)")
+    raw = payload["home_id"]
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)) or not str(raw).strip():
+        raise RoomStoreError("home_id must be a non-empty string, or null")
+    return str(raw).strip()
 
 
 def validate_default_room_settings(value: Any) -> dict[str, Any]:
@@ -2106,6 +2122,10 @@ class RoomCoordinator:
             if action == "room/set-sensor":
                 room = self._store.set_sensor(_extract_room_id(payload), payload.get("sensor"))
                 return {"room": room.to_dict()}
+            if action == "room/set-home":
+                home_id = _extract_home_id(payload)
+                rooms = self._store.set_home(_extract_room_ids(payload), home_id)
+                return {"room_ids": [r.room_id for r in rooms], "home_id": home_id}
             if action == "room/delete":
                 rid = _extract_room_id(payload)
                 self._store.delete(rid)
