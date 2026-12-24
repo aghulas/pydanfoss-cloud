@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Unreleased** — `z2m_contract`, `relay_shadow`, `relay_z2m`, `room_coordinator`: the demand a head
+- **0.16.1** — `z2m_contract`, `relay_shadow`, `relay_z2m`, `room_coordinator`: the demand a head
   leaves just after its valve adaptation no longer counts either. A head reports the end of the run
   one or two reports (57 to 121 s, measured) before it drops `heat_required`: each end of run
   therefore made its room call for heat for a minute or two. That tail is discounted for
