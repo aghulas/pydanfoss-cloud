@@ -769,7 +769,7 @@ class RoomCoordinator:
             dev = self._fleet.get(addr) if addr else None
             if dev is None:
                 return
-            decode_z2m_state(dev, payload)
+            decode_z2m_state(dev, payload, now=now)
             key = normalize_address(dev.id)
 
             # Capture optional Z2M ``schedule_<day>`` read-back properties if exposed (§5.3).

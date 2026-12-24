@@ -196,7 +196,10 @@ class DanfossDevice:
     heat_request: bool | None = None  # DP 162 heat_supply_request
     # True when the head's last state message shows an adaptation run in a room clearly above its
     # setpoint (``z2m_contract.is_adaptation_only``): its open valve is then not a heat demand.
+    # Also True for the short tail after the run (``ADAPTATION_TAIL_S``).
     adaptation_only: bool = False
+    # Receiver's clock at the last message whose demand the run itself explained; None = no tail.
+    adaptation_seen_at: float | None = None
     window_open: bool | None = None  # DP 25 window_state
     # Raw Zigbee2MQTT `window_open_internal` enum (e.g. "open", "external_open", "closed")
     window_open_internal: str | None = None

@@ -14,8 +14,9 @@ Decision rule (``relay_demand``), three-valued and never guessed:
 
 - a head *calls* when it is online, its reading is fresh and ``heat_required`` (DP 162) is True,
   unless that demand is proven to come from its adaptation run alone
-  (``z2m_contract.is_adaptation_only``: it is then idle); it is *idle* when online, fresh and
-  False; an offline head does not vote; anything else (stale, never reported) is *unknown*;
+  (``z2m_contract.is_adaptation_only``: it is then idle), or to be what is left of it just after
+  its end (``z2m_contract.ADAPTATION_TAIL_S``); it is *idle* when online, fresh and False; an
+  offline head does not vote; anything else (stale, never reported) is *unknown*;
 - a linked room calls when one of its heads calls; it is idle when every voting head is idle;
   otherwise (no voting head, a head unknown, the room not resolved to heads) it is unknown;
 - the relay is wanted ON when at least ``min_rooms_calling`` rooms call, OFF when even every
@@ -447,7 +448,7 @@ class RelayShadow:
             return
         if not isinstance(payload, dict):
             return
-        decode_z2m_state(entry.dev, payload)
+        decode_z2m_state(entry.dev, payload, now=now)
         # Freshness is that of the value that votes. The bridge leaves ``heat_required`` out of a
         # head's state when a poll did not read it: the previous value then ages, and turns
         # unknown after ``input_stale_s``, instead of passing for fresh.

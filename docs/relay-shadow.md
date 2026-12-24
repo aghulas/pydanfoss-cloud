@@ -62,6 +62,13 @@ an isolated head is what kept a relay ON in December, so the comparison is meani
   - `radiator_covered` is not true, unless `external_measured_room_sensor` holds a value. When it
     does, the lower of the two temperatures is used.
 
+  The demand outlives the run: a head reports the end of its run one or two reports (57 to 121 s,
+  measured on 63 runs) before it drops `heat_required`. That tail is discounted too, for at most
+  240 s (`ADAPTATION_TAIL_S`) after the last message that showed the run with a demand, while each
+  message reports an ended run and proves the three other conditions. The first message that does
+  not (no demand, a setpoint raised, a value missing) ends the tail for good. A tail whose run was
+  not seen (start, reconnection) is not discounted.
+
   Otherwise the demand counts: a value missing, a temperature near the setpoint, a room below it.
   So an adaptation run in a room close to its setpoint still calls. The head is idle rather than
   unknown because an unknown demand ends in the drive stage's fail state (ON).
