@@ -62,6 +62,12 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.17.0** — `room_coordinator`, `room_store`, `room_view`: new request `room/set-home`, which
+  records the home (building) of existing rooms: `room_ids` (or `room_id`), `home_id` (`null` clears
+  it) and an optional `home_name`. All or nothing, and a label only: nothing is written to a head.
+  `room/create` accepts `home_name` too. The name is stored with the room and published in
+  `bridge/rooms` next to `home_id`, for a home the Danfoss account no longer names. Without a name in
+  the request, a room staying in the same home keeps the one it had; a room changing home loses it.
 - **0.16.1** — `z2m_contract`, `relay_shadow`, `relay_z2m`, `room_coordinator`: the demand a head
   leaves just after its valve adaptation no longer counts either. A head reports the end of the run
   one or two reports (57 to 121 s, measured) before it drops `heat_required`: each end of run
