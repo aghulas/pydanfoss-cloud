@@ -62,6 +62,15 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `z2m_contract`, `relay_shadow`, `relay_z2m`, `room_coordinator`: the demand a head
+  leaves just after its valve adaptation no longer counts either. A head reports the end of the run
+  one or two reports (57 to 121 s, measured) before it drops `heat_required`: each end of run
+  therefore made its room call for heat for a minute or two. That tail is discounted for
+  `ADAPTATION_TAIL_S` (240 s) after the last message that showed the run, while every message still
+  proves that the room needs no heat (same proofs as `is_adaptation_only`, unchanged). A demand that
+  stops, a setpoint raised or a missing proof ends the tail for good. `decode_z2m_state` takes an
+  optional `now` (caller's monotonic clock); without it, behaviour is that of 0.16.0. A coordinator
+  that starts or reconnects during a tail has not seen the run: that demand counts.
 - **0.16.0** — `room_coordinator` / `room_store`: site template of room settings. Option
   `default_room_settings` (object, empty by default = unchanged behaviour; CLI
   `--default-room-settings JSON`, env `DANFOSS_DEFAULT_ROOM_SETTINGS`), keys of

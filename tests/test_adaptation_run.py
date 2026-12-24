@@ -16,7 +16,11 @@ from pydanfoss_cloud.decode import DanfossDevice
 from pydanfoss_cloud.relay_shadow import head_vote
 from pydanfoss_cloud.relay_z2m import StoreRoom, Z2mRelayConfig, Z2mRelayShadow
 from pydanfoss_cloud.room_view import build_heat_demand
-from pydanfoss_cloud.z2m_contract import decode_z2m_state, is_adaptation_only
+from pydanfoss_cloud.z2m_contract import (
+    ADAPTATION_TAIL_S,
+    decode_z2m_state,
+    is_adaptation_only,
+)
 
 ADAPTING: dict[str, Any] = {
     "adaptation_run_status": "in_progress",
@@ -220,3 +224,97 @@ def test_heat_demand_lists_discounted_rooms_with_the_reason() -> None:
 def test_heat_demand_not_calling_when_every_demand_is_discounted() -> None:
     hd = build_heat_demand({"r": [_dev("a", ADAPTING)]}, now=1000)
     assert hd["calling"] is False and hd["rooms_calling"] == []
+
+
+# --- the demand left just after the run ----------------------------------------------------------
+#
+# A head reports the end of its run one or two reports before it drops ``heat_required``.
+
+ENDED: dict[str, Any] = {**ADAPTING, "adaptation_run_status": "none"}
+IDLE: dict[str, Any] = {
+    **ENDED,
+    "heat_required": False,
+    "running_state": "idle",
+    "pi_heating_demand": 0,
+}
+
+
+def _replay(*messages: tuple[float, dict[str, Any]]) -> list[bool]:
+    """``adaptation_only`` after each ``(time, message)`` received by one head."""
+    dev = DanfossDevice(id="a", name="a", category="head", online=True)
+    return [decode_z2m_state(dev, msg, now=at).adaptation_only for at, msg in messages]
+
+
+@pytest.mark.parametrize("status", ["none", "found", "lost", 0, 2])
+def test_tail_of_a_run_is_discounted(status: object) -> None:
+    ended = {**ENDED, "adaptation_run_status": status}
+    # The clock may start at 0: a run seen then is seen all the same.
+    assert _replay((0, ADAPTING), (60, ended), (120, ended), (180, ended)) == [True] * 4
+
+
+def test_tail_is_bounded_and_never_renews_itself() -> None:
+    last = ADAPTATION_TAIL_S
+    assert _replay((0, ADAPTING), (last, ENDED), (last + 1, ENDED), (last + 2, ENDED)) == [
+        True,
+        True,
+        False,
+        False,
+    ]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        IDLE,
+        {**ENDED, "occupied_heating_setpoint": 20},
+        {**ENDED, "programming_operation_mode": "schedule_with_preheat"},
+        {**ENDED, "local_temperature": 6.0},
+        {**ENDED, "adaptation_run_status": None},
+        {"heat_required": True},
+    ],
+)
+def test_tail_ended_early_does_not_come_back(message: dict[str, Any]) -> None:
+    assert _replay((0, ADAPTING), (60, ENDED), (70, message), (80, ENDED)) == [
+        True,
+        True,
+        False,
+        False,
+    ]
+
+
+def test_no_tail_without_a_discounted_demand_during_the_run() -> None:
+    warm = {**ADAPTING, "occupied_heating_setpoint": 20}
+    assert _replay((0, warm), (60, ENDED)) == [False, False]
+    quiet = {**ADAPTING, "heat_required": False}
+    assert _replay((0, quiet), (60, ENDED)) == [True, False]
+    assert _replay((0, ENDED)) == [False]
+
+
+def test_no_tail_without_a_clock() -> None:
+    dev = DanfossDevice(id="a", name="a", category="head", online=True)
+    assert decode_z2m_state(dev, ADAPTING).adaptation_only is True
+    assert decode_z2m_state(dev, ENDED).adaptation_only is False
+
+
+def test_relay_not_wanted_during_the_tail() -> None:
+    sh = _shadow()
+    sh.ingest("Head 2", json.dumps(IDLE), 0)
+    sh.ingest("Head 1", json.dumps(ADAPTING), 0)
+    for at in (60, 120):
+        sh.ingest("Head 1", json.dumps(ENDED), at)
+        relay, room = _eval(sh, at)
+        assert relay["wanted"]["baseline"] is False and relay["wanted"]["drive"] is False
+        assert room["heads_calling"] == 0 and room["heads_adaptation_only"] == 1
+    # The same demand, still there once the window is over, is a real one.
+    sh.ingest("Head 1", json.dumps(ENDED), ADAPTATION_TAIL_S + 60)
+    relay, room = _eval(sh, ADAPTATION_TAIL_S + 60)
+    assert relay["wanted"]["baseline"] is True and room["heads_calling"] == 1
+
+
+def test_reconnection_forgets_the_tail() -> None:
+    sh = _shadow()
+    sh.ingest("Head 1", json.dumps(ADAPTING), 0)
+    sh.invalidate_inputs()
+    sh.ingest("Head 1", json.dumps(ENDED), 60)
+    _relay, room = _eval(sh, 60)
+    assert room["heads_calling"] == 1

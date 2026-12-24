@@ -309,6 +309,10 @@ _ADAPTATION_RUNNING_RAW = frozenset({1, 5})
 # The head's own regulation offset, when positive, is added; not reported, its largest value is.
 ADAPTATION_MARGIN_C = 2.0
 MAX_REGULATION_OFFSET_C = 2.5
+# How long (s) after the last message showing the run its demand may still be discounted. A head
+# drops ``heat_required`` one or two reports (57 to 121 s measured, 63 runs) after it reports the
+# end of the run, itself up to a report (60 s) after that last message; plus one missed report.
+ADAPTATION_TAIL_S = 240.0
 # A measured temperature outside this range (°C) is not trusted (sensor fault, "invalid" marker).
 _PLAUSIBLE_TEMPERATURE_C = (0.0, 50.0)
 
@@ -337,14 +341,20 @@ def is_adaptation_only(payload: Mapping[str, Any]) -> bool:
 
     Anything missing, unreadable or closer to the setpoint gives False: the demand then counts.
     """
+    return _adaptation_running(payload) is True and _room_needs_no_heat(payload)
+
+
+def _adaptation_running(payload: Mapping[str, Any]) -> bool | None:
+    """Whether the head reports a run in progress; None when it reports no readable status."""
     status = payload.get("adaptation_run_status")
     if isinstance(status, str):
-        running = status.strip().lower() in _ADAPTATION_RUNNING_TEXT
-    else:
-        running = _number(status) in _ADAPTATION_RUNNING_RAW
-    if not running:
-        return False
+        return status.strip().lower() in _ADAPTATION_RUNNING_TEXT
+    number = _number(status)
+    return None if number is None else number in _ADAPTATION_RUNNING_RAW
 
+
+def _room_needs_no_heat(payload: Mapping[str, Any]) -> bool:
+    """The proofs of ``is_adaptation_only`` other than the run itself."""
     if programming_mode_from_z2m(payload.get("programming_operation_mode"))[1] is not False:
         return False
     if payload.get("preheat_status") not in (None, False):
@@ -369,14 +379,46 @@ def is_adaptation_only(payload: Mapping[str, Any]) -> bool:
     return min(readings) >= setpoint + raised + ADAPTATION_MARGIN_C
 
 
+def _note_adaptation(dev: DanfossDevice, payload: Mapping[str, Any], now: float | None) -> None:
+    """Set ``dev.adaptation_only`` from this message, and from the run that just ended.
+
+    A head reports the end of its run one or two reports before it drops ``heat_required``. That
+    tail is discounted too, for ``ADAPTATION_TAIL_S`` at most, while each message still proves that
+    the room needs no heat. Anything else ends the tail for good (no demand, a setpoint raised, a
+    proof missing): the next demand counts. Without a clock (``now``), there is no tail.
+    """
+    demand = bool(payload.get("heat_required"))
+    if is_adaptation_only(payload):
+        dev.adaptation_only = True
+        dev.adaptation_seen_at = now if demand else None
+        return
+    seen_at = dev.adaptation_seen_at
+    dev.adaptation_only = (
+        demand
+        and now is not None
+        and seen_at is not None
+        and 0 <= now - seen_at <= ADAPTATION_TAIL_S
+        and _adaptation_running(payload) is False
+        and _room_needs_no_heat(payload)
+    )
+    if not dev.adaptation_only:
+        dev.adaptation_seen_at = None
+
+
 def decode_z2m_state(
     dev: DanfossDevice,
     payload: dict[str, Any],
     *,
     online: bool | None = None,
+    now: float | None = None,
 ) -> DanfossDevice:
     """Apply a ``<prefix>/<friendly_name>`` state JSON (from ``zigbee2mqtt`` or ``danfoss2mqtt``)
-    onto ``dev`` and return the updated ``DanfossDevice``."""
+    onto ``dev`` and return the updated ``DanfossDevice``.
+
+    ``now`` is the reception time on the caller's own monotonic clock. It only serves to discount
+    the demand left just after an adaptation run (``ADAPTATION_TAIL_S``); without it, that demand
+    counts.
+    """
     if online is not None:
         dev.online = online
 
@@ -465,8 +507,8 @@ def decode_z2m_state(
         dev.exercise_time = str(payload["trigger_time"]).strip().lower()
     if "heat_required" in payload and payload["heat_required"] is not None:
         dev.heat_request = bool(payload["heat_required"])
-    # Judged on this message alone: a partial one (a new setpoint, say) drops an earlier True.
-    dev.adaptation_only = is_adaptation_only(payload)
+    # A partial message (a new setpoint, say) drops an earlier True.
+    _note_adaptation(dev, payload, now)
     if "mounted_mode_active" in payload and payload["mounted_mode_active"] is not None:
         dev.mounting = bool(payload["mounted_mode_active"])
 

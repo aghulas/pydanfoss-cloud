@@ -173,6 +173,37 @@ def test_heat_demand_compared_without_timestamp_but_kept_fresh() -> None:
     assert json.loads(tx.last(HEAT))["calling"] is True
 
 
+def test_heat_demand_ignores_the_tail_of_an_adaptation_run() -> None:
+    tx, coord, _store, clock = _setup()
+    run = {
+        "adaptation_run_status": "in_progress",
+        "heat_required": True,
+        "running_state": "heat",
+        "pi_heating_demand": 30,
+        "local_temperature": 11.0,
+        "occupied_heating_setpoint": 5,
+        "programming_operation_mode": "setpoint",
+        "radiator_covered": False,
+    }
+
+    def demand(message: dict, after_s: float) -> dict:
+        clock.mono += after_s
+        tx.inject("zigbee2mqtt/head_a", message)
+        coord.tick()
+        return json.loads(tx.last(HEAT))
+
+    assert demand(run, 15)["calling"] is False
+    for _ in range(2):  # the run is over, its demand not yet
+        tail = demand({**run, "adaptation_run_status": "none"}, 60)
+        assert tail["calling"] is False
+        assert [r["heads"] for r in tail["rooms_discounted"]] == [1]
+        # The device list is published again at any time: the run is not forgotten.
+        listed = [_desc("head_a", "0xA1")]
+        tx.inject("zigbee2mqtt/bridge/devices", listed)
+    heating = {**run, "adaptation_run_status": "none", "occupied_heating_setpoint": 20}
+    assert demand(heating, 15)["calling"] is True
+
+
 def test_full_republication_after_broker_reconnect() -> None:
     tx, coord, _store, clock = _setup()
     coord.tick()

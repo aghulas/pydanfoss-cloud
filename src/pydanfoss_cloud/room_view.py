@@ -309,11 +309,11 @@ def build_heat_demand(
 
     ``room_members`` maps room_id -> its reported member devices. A room calls for heat when any
     online member reports ``heat_required`` or an open valve, unless that member only runs its
-    adaptation (``z2m_contract.is_adaptation_only``). ``rooms_discounted`` lists the rooms holding
-    such members, with their number and the reason; a room is in both lists when another of its
-    members really calls. ``max_valve`` is the measured opening, discounted heads included. The
-    message carries a timestamp and a validity window so a consumer can treat a stale or missing
-    message as "unknown".
+    adaptation, or has just ended it (``DanfossDevice.adaptation_only``). ``rooms_discounted`` lists
+    the rooms holding such members, with their number and the reason; a room is in both lists when
+    another of its members really calls. ``max_valve`` is the measured opening, discounted heads
+    included. The message carries a timestamp and a validity window so a consumer can treat a stale
+    or missing message as "unknown".
     """
     names = room_names or {}
     rooms_calling: list[dict[str, Any]] = []

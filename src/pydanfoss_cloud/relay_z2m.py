@@ -350,7 +350,7 @@ class Z2mRelayShadow(RelayShadow):
             entry.seen_at = now
             self._state_keys[cfg.device] = key
             return
-        decode_z2m_state(entry.dev, payload)
+        decode_z2m_state(entry.dev, payload, now=now)
         if payload.get("heat_required") is not None:
             entry.seen_at = now
 
@@ -383,6 +383,7 @@ class Z2mRelayShadow(RelayShadow):
                 else:
                     item.dev.heat_request = None
                     item.dev.adaptation_only = False
+                    item.dev.adaptation_seen_at = None
 
     # --- resolution -----------------------------------------------------------------------------
 
