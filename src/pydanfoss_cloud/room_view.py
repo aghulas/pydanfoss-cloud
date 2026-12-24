@@ -189,7 +189,7 @@ def build_room_view(
 
     Shape matches what ``danfoss2mqtt`` already publishes (``group_id``, ``name``, ``home_id``,
     ``members``, ``temperature``, ``humidity``, ``setpoint``, ``setpoints``, ``mode``, ``heating``,
-    ``schedule``) plus ``desired`` and ``drift`` (``docs/z2m-cloud-parity.md`` §5.1).
+    ``schedule``) plus ``home_name``, ``desired`` and ``drift`` (``docs/z2m-cloud-parity.md`` §5.1).
     """
     agg = aggregate_room(
         Room(
@@ -216,6 +216,7 @@ def build_room_view(
         "name": room.name,
         "prefix": room.prefix,
         "home_id": room.home_id,
+        "home_name": room.home_name,
         "members": list(room.members),
         "sensor": room.sensor,
         "head_count": agg.head_count,

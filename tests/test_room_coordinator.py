@@ -221,6 +221,9 @@ def test_set_home_labels_rooms_and_nothing_else(tmp_path: Path) -> None:
         {"room_ids": ["r1"], "home_id": "  "},
         {"room_ids": ["r1"], "home_id": True},
         {"room_ids": [], "home_id": "home-2"},
+        {"room_ids": ["r1"], "home_id": "home-2", "home_name": " "},
+        {"room_ids": ["r1"], "home_id": "home-2", "home_name": 7},
+        {"room_ids": ["r1"], "home_id": None, "home_name": "Building 1"},  # a name of nothing
     ],
 )
 def test_set_home_refused_changes_nothing(payload: dict) -> None:
@@ -232,6 +235,39 @@ def test_set_home_refused_changes_nothing(payload: dict) -> None:
     resp = json.loads(tx.last("danfoss-rooms/bridge/response/room/set-home"))
     assert resp["status"] == "error"
     assert store.get("r1").home_id == "home-1"
+
+
+def test_home_name_is_kept_and_published(tmp_path: Path) -> None:
+    path = tmp_path / "rooms.json"
+    store = RoomStore(path)
+    store.create("One", "zigbee2mqtt", members=["0xAAAA"], room_id="r1")
+    tx, coord = _make(store=store)
+    coord.start()
+
+    def published(room_id: str) -> tuple[str | None, str | None]:
+        rooms = {r["group_id"]: r for r in json.loads(tx.last("danfoss-rooms/bridge/rooms"))}
+        return rooms[room_id]["home_id"], rooms[room_id].get("home_name")
+
+    def set_home(**payload: object) -> dict:
+        tx.inject("danfoss-rooms/bridge/request/room/set-home", {"room_id": "r1", **payload})
+        return json.loads(tx.last("danfoss-rooms/bridge/response/room/set-home"))
+
+    assert set_home(home_id="h1", home_name=" Building 1 ")["home_name"] == "Building 1"
+    assert published("r1") == ("h1", "Building 1")
+    assert RoomStore(path).load().get("r1").home_name == "Building 1"
+    set_home(home_id="h1")  # same home, no name given: kept
+    assert published("r1") == ("h1", "Building 1")
+    set_home(home_id="h2")  # another home: the old name must not follow
+    assert published("r1") == ("h2", None)
+    set_home(home_id="h2", home_name="Building 2")
+    set_home(home_id=None)
+    assert published("r1") == (None, None)
+    # A new room can carry both from the start.
+    tx.inject(
+        "danfoss-rooms/bridge/request/room/create",
+        {"room_id": "r2", "name": "Two", "home_id": "h1", "home_name": "Building 1"},
+    )
+    assert published("r2") == ("h1", "Building 1")
 
 
 def test_request_errors() -> None:

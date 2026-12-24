@@ -209,6 +209,18 @@ def _extract_home_id(payload: Mapping[str, Any]) -> str | None:
     return str(raw).strip()
 
 
+def _extract_home_name(payload: Mapping[str, Any]) -> str | None:
+    """Optional ``home_name`` of a request; it needs a ``home_id`` to name."""
+    raw = payload.get("home_name")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise RoomStoreError("home_name must be a non-empty string")
+    if payload.get("home_id") is None:
+        raise RoomStoreError("home_name needs a home_id")
+    return raw.strip()
+
+
 def validate_default_room_settings(value: Any) -> dict[str, Any]:
     """Validate the site's ``default_room_settings`` template (empty = no template).
 
@@ -2109,6 +2121,7 @@ class RoomCoordinator:
                     room_id=payload.get("room_id"),
                     desired=settings,
                     settings_pending=bool(settings),
+                    home_name=_extract_home_name(payload),
                 )
                 return {"room": room.to_dict(), "settings": settings}
             if action == "room/rename":
@@ -2124,8 +2137,15 @@ class RoomCoordinator:
                 return {"room": room.to_dict()}
             if action == "room/set-home":
                 home_id = _extract_home_id(payload)
-                rooms = self._store.set_home(_extract_room_ids(payload), home_id)
-                return {"room_ids": [r.room_id for r in rooms], "home_id": home_id}
+                home_name = _extract_home_name(payload)
+                rooms = self._store.set_home(_extract_room_ids(payload), home_id, home_name)
+                result: dict[str, Any] = {
+                    "room_ids": [r.room_id for r in rooms],
+                    "home_id": home_id,
+                }
+                if home_name is not None:
+                    result["home_name"] = home_name
+                return result
             if action == "room/delete":
                 rid = _extract_room_id(payload)
                 self._store.delete(rid)
