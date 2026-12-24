@@ -8,6 +8,7 @@ the coordinator never writes to a head — is asserted explicitly (`test_never_p
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -179,6 +180,58 @@ def test_request_full_vocabulary() -> None:
     assert len(store) == 0
     resp = json.loads(tx.last("danfoss-rooms/bridge/response/room/delete"))
     assert resp["status"] == "ok" and resp["room_id"] == "r1"
+
+
+def test_set_home_labels_rooms_and_nothing_else(tmp_path: Path) -> None:
+    path = tmp_path / "rooms.json"
+    store = RoomStore(path)
+    for rid, member in (("r1", "0xAAAA"), ("r2", "0xBBBB"), ("r3", "0xCCCC")):
+        store.create(rid, "zigbee2mqtt", members=[member], room_id=rid, desired={"mode": "holiday"})
+    before = {r.room_id: r.to_dict() for r in store.rooms()}
+    tx, coord = _make(store=store)
+    coord.start()
+    tx.inject(
+        "danfoss-rooms/bridge/request/room/set-home",
+        {"room_ids": ["r1", "r2"], "home_id": "home-1", "transaction": "t1"},
+    )
+    resp = json.loads(tx.last("danfoss-rooms/bridge/response/room/set-home"))
+    assert resp == {
+        "status": "ok",
+        "room_ids": ["r1", "r2"],
+        "home_id": "home-1",
+        "transaction": "t1",
+    }
+    rooms = {r["group_id"]: r for r in json.loads(tx.last("danfoss-rooms/bridge/rooms"))}
+    assert [rooms[r]["home_id"] for r in ("r1", "r2", "r3")] == ["home-1", "home-1", None]
+    # Persisted, and only the label changed.
+    after = {r.room_id: r.to_dict() for r in RoomStore(path).load().rooms()}
+    assert after["r1"] == {**before["r1"], "home_id": "home-1"}
+    assert after["r3"] == before["r3"]
+    assert not any(t.endswith("/set") for t in tx.topics())
+    # An explicit null clears it.
+    tx.inject("danfoss-rooms/bridge/request/room/set-home", {"room_id": "r1", "home_id": None})
+    assert store.get("r1").home_id is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"room_ids": ["r1", "ghost"], "home_id": "home-2"},  # unknown room: nothing changes
+        {"room_ids": ["r1"]},  # home_id missing: never read as "clear"
+        {"room_ids": ["r1"], "home_id": "  "},
+        {"room_ids": ["r1"], "home_id": True},
+        {"room_ids": [], "home_id": "home-2"},
+    ],
+)
+def test_set_home_refused_changes_nothing(payload: dict) -> None:
+    store = RoomStore()
+    store.create("Living", "zigbee2mqtt", members=["0xAAAA"], room_id="r1", home_id="home-1")
+    tx, coord = _make(store=store)
+    coord.start()
+    tx.inject("danfoss-rooms/bridge/request/room/set-home", payload)
+    resp = json.loads(tx.last("danfoss-rooms/bridge/response/room/set-home"))
+    assert resp["status"] == "error"
+    assert store.get("r1").home_id == "home-1"
 
 
 def test_request_errors() -> None:
