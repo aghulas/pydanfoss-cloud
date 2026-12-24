@@ -30,6 +30,7 @@ from typing import Any
 from .const import SETPOINT_MAX, SETPOINT_MIN, SETPOINT_STEP
 from .decode import DanfossDevice
 from .schedule import DAYS, MAX_TRANSITIONS_PER_DAY, validate_days
+from .z2m_contract import EXERCISE_DAYS, is_exercise_day, is_exercise_time
 
 # Per-head outcome vocabulary — the same words the Companion's WriteJob uses (writejob.py).
 HEAD_APPLIED = "applied"
@@ -369,7 +370,15 @@ def build_z2m_schedule_payloads(
 # --- Stage 5: room-wide settings validation ----------------------------------------------------
 
 ROOM_SETTING_KEYS = frozenset(
-    {"child_lock", "window_detection", "min_setpoint", "max_setpoint", "preheat"}
+    {
+        "child_lock",
+        "window_detection",
+        "min_setpoint",
+        "max_setpoint",
+        "preheat",
+        "exercise_day",
+        "exercise_time",
+    }
 )
 
 
@@ -383,7 +392,11 @@ def validate_room_settings(
     *,
     current_desired: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate room-wide settings (child_lock, window_detection, min/max_setpoint, preheat)."""
+    """Validate room-wide settings (:data:`ROOM_SETTING_KEYS`).
+
+    ``exercise_day`` is a lower-case English weekday, ``exercise_time`` ``"HH:MM"`` text: a number
+    would silently disable the weekly valve exercise, so it is refused.
+    """
     if not isinstance(raw_settings, Mapping) or not raw_settings:
         raise SettingsValidationError("settings must be a non-empty object")
     unknown = sorted(set(raw_settings) - ROOM_SETTING_KEYS)
@@ -397,6 +410,15 @@ def validate_room_settings(
             if not isinstance(val, bool):
                 raise SettingsValidationError(f"{key} must be a boolean")
             cleaned[key] = val
+
+    if "exercise_day" in raw_settings:
+        if not is_exercise_day(raw_settings["exercise_day"]):
+            raise SettingsValidationError(f"exercise_day must be one of {', '.join(EXERCISE_DAYS)}")
+        cleaned["exercise_day"] = raw_settings["exercise_day"]
+    if "exercise_time" in raw_settings:
+        if not is_exercise_time(raw_settings["exercise_time"]):
+            raise SettingsValidationError('exercise_time must be text "HH:MM" (00:00-23:59)')
+        cleaned["exercise_time"] = raw_settings["exercise_time"]
 
     for key in ("min_setpoint", "max_setpoint"):
         if key in raw_settings:

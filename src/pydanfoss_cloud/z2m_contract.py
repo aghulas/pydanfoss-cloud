@@ -13,6 +13,7 @@ Used on both sides of the Mosquitto broker:
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -457,6 +458,11 @@ def decode_z2m_state(
         dev.max_setpoint = float(payload["max_heat_setpoint_limit"])
     if "min_heat_setpoint_limit" in payload and payload["min_heat_setpoint_limit"] is not None:
         dev.min_setpoint = float(payload["min_heat_setpoint_limit"])
+    if "day_of_week" in payload and payload["day_of_week"] is not None:
+        dev.exercise_day = str(payload["day_of_week"]).strip().lower()
+    if "trigger_time" in payload and payload["trigger_time"] is not None:
+        # Kept as reported: "undefined", or a number echoed by a bad write, must show as a drift.
+        dev.exercise_time = str(payload["trigger_time"]).strip().lower()
     if "heat_required" in payload and payload["heat_required"] is not None:
         dev.heat_request = bool(payload["heat_required"])
     # Judged on this message alone: a partial one (a new setpoint, say) drops an earlier True.
@@ -512,6 +518,30 @@ def decode_z2m_state(
     return dev
 
 
+# Zigbee2MQTT ``day_of_week`` values the coordinator writes ("away_or_vacation", which means "not
+# defined", is left out on purpose).
+EXERCISE_DAYS: tuple[str, ...] = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
+_EXERCISE_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def is_exercise_day(value: Any) -> bool:
+    """Whether ``value`` is a lower-case English weekday name."""
+    return isinstance(value, str) and value in EXERCISE_DAYS
+
+
+def is_exercise_time(value: Any) -> bool:
+    """Whether ``value`` is a time of day as ``"HH:MM"`` text (00:00 to 23:59, zero-padded)."""
+    return isinstance(value, str) and _EXERCISE_TIME.fullmatch(value) is not None
+
+
 # --- Companion -> Bridge command builder (<prefix>/<friendly_name>/set) ------------------------
 
 
@@ -527,6 +557,8 @@ def encode_z2m_set_command(
     external_sensor_temp_c: float | None = None,
     window_open_external: bool | None = None,
     load_room_mean: int | None = None,
+    exercise_day: str | None = None,
+    exercise_time: str | None = None,
 ) -> dict[str, Any]:
     """Build a ``<prefix>/<friendly_name>/set`` JSON command payload understood by both
     ``zigbee2mqtt`` and ``danfoss2mqtt``.
@@ -534,6 +566,10 @@ def encode_z2m_set_command(
     ``setpoint_scheduled`` picks the property carrying the setpoint (``docs/z2m-cloud-parity.md``
     §3): ``occupied_heating_setpoint`` for a user change (aggressive valve response), or
     ``occupied_heating_setpoint_scheduled`` for a change the coordinator makes on its own.
+
+    ``exercise_day`` / ``exercise_time`` (weekly valve exercise) are for ``zigbee2mqtt`` only. The
+    time must be ``"HH:MM"`` text: Zigbee2MQTT turns a number into "undefined", which silently
+    disables the exercise, so anything else is refused here.
     """
     cmd: dict[str, Any] = {}
     if setpoint is not None:
@@ -562,12 +598,21 @@ def encode_z2m_set_command(
         cmd["window_open_external"] = bool(window_open_external)
     if load_room_mean is not None:
         cmd["load_room_mean"] = int(load_room_mean)
+    if exercise_day is not None:
+        if not is_exercise_day(exercise_day):
+            raise ValueError(f"exercise day {exercise_day!r} is not a weekday name")
+        cmd["day_of_week"] = exercise_day
+    if exercise_time is not None:
+        if not is_exercise_time(exercise_time):
+            raise ValueError(f'exercise time {exercise_time!r} is not "HH:MM" text')
+        cmd["trigger_time"] = exercise_time
     if not cmd:
         raise ValueError("empty command payload")
     return cmd
 
 
 __all__ = [
+    "EXERCISE_DAYS",
     "HEAD_MODELS",
     "RELAY_MODELS",
     "SENSOR_MODELS",
@@ -579,6 +624,8 @@ __all__ = [
     "encode_z2m_set_command",
     "encode_z2m_state",
     "is_adaptation_only",
+    "is_exercise_day",
+    "is_exercise_time",
     "programming_mode_from_z2m",
     "programming_mode_to_z2m",
     "window_open_internal_text",

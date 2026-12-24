@@ -202,6 +202,10 @@ class DanfossDevice:
     window_open_internal: str | None = None
     window_detection: bool | None = None  # DP 116 window_toggle
     child_lock: bool | None = None  # DP 30 child_lock
+    # Weekly valve exercise, as Zigbee2MQTT reports ``day_of_week`` ("saturday") and
+    # ``trigger_time`` ("HH:MM", "undefined" = no exercise); None = not reported
+    exercise_day: str | None = None
+    exercise_time: str | None = None
     max_setpoint: float | None = None  # °C (DP 18)
     min_setpoint: float | None = None  # °C (DP 27)
     schedule_active: bool | None = None  # DP 172 bit 0 (R6); None if DP absent

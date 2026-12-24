@@ -62,6 +62,28 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `room_coordinator` / `room_store`: site template of room settings. Option
+  `default_room_settings` (object, empty by default = unchanged behaviour; CLI
+  `--default-room-settings JSON`, env `DANFOSS_DEFAULT_ROOM_SETTINGS`), keys of
+  `write_job.ROOM_SETTING_KEYS` (`child_lock`, `window_detection`, `min_setpoint`,
+  `max_setpoint`, `preheat`, `exercise_day`, `exercise_time`), validated by
+  `validate_room_settings` at start: a bad value stops the coordinator with a clear message.
+  `room/create` accepts `settings` (partial override) and `apply_defaults` (default `true`); the
+  effective settings are validated before the room is created, stored in the room's `desired`,
+  returned in the response and published in `bridge/rooms` (`desired`, `settings_pending`). No
+  head is written at creation: the settings are sent **once**, by the `room/set-settings` job
+  (per-head `job_status`, response on `bridge/response/room/apply-defaults`), at the first tick
+  where the room is armed and every member is reported and online. Later drift is left to Stage 5
+  reconciliation, which leaves the pending settings to that job and never writes `preheat` to a
+  room without a schedule (it would start the head's factory one). A room that already exists is
+  never changed by the template: send it `room/set-settings` (heads that already match get no
+  write).
+- **Unreleased** — `write_job` / `z2m_contract` / `room_view`: weekly valve exercise in the room
+  settings. `exercise_day` (`monday` … `sunday`) and `exercise_time` (**text** `"HH:MM"`), accepted
+  by `room/set-settings`, `room/create` and `default_room_settings`, written as `day_of_week` /
+  `trigger_time`, read back, compared for drift and reconciled. Any other form is refused: a number
+  makes Zigbee2MQTT write "undefined", which silently disables the exercise. During daylight saving
+  time the exercise can be an hour off (the head keeps standard time). Zigbee2MQTT rooms only.
 - **Unreleased** — `z2m_contract`, `relay_shadow`, `relay_z2m`, `room_view`: a head that runs its
   valve adaptation no longer counts as a heat demand of its own. `is_adaptation_only` discounts it
   only when one state message proves it: `adaptation_run_status` in progress, measured temperature
