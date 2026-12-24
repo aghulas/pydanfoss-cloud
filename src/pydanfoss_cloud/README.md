@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Unreleased** — `room_coordinator`: a running holiday can be edited (`holiday/set` with its
+- **0.17.1** — `room_coordinator`: a running holiday can be edited (`holiday/set` with its
   `holiday_id`). A new temperature is sent once to the rooms it holds; a room taken off the list, or
   a start moved to the future, sends the rooms back to their schedule (they stayed at the holiday
   temperature, a removed room even after the end). A room set by hand since is left as it is. An
