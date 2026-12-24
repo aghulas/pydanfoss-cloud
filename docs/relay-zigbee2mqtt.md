@@ -60,7 +60,7 @@ Rules applied:
 | After a coordinator restart | Zigbee2MQTT does not retain device states by default, and a relay that does not change does not report: in shadow mode (no `/get`) its state would stay **unknown**. Hence the device option `retain: true` on the relay only (procedure step 2.7, **answer 9**: yes). The retained state is kept whether it arrives before or after `bridge/devices`, and whether the broker accepts the first connection before or after the coordinator's start. It is the last state published, not a fresh reading. An armed drive reads it itself (`/get` after its first command). |
 | Its rooms | **Coordinator rooms** (`room_id` of the store), listed in `rooms`. Only rooms on the coordinator's source prefix count. A listed room missing from the store is unknown, never idle. |
 | A room's heads | The store's members, as Zigbee2MQTT lists them. A member Zigbee2MQTT does not list is an unknown head. A room with no member is idle. |
-| A head's vote | Same rule as the cloud shadow: `heat_required` only (`pi_heating_demand` and `running_state` do not vote); offline heads do not vote. Stale after `relay_z2m_input_stale_s` (**2 h**, design §4.3). This relies on Zigbee2MQTT's `cache_state` (on by default), which repeats `heat_required` in every state message of the head. |
+| A head's vote | Same rule as the cloud shadow: `heat_required` only (`pi_heating_demand` and `running_state` do not vote); offline heads do not vote. A demand proven to come from an adaptation run alone is idle (`docs/relay-shadow.md`, *Decision*). Stale after `relay_z2m_input_stale_s` (**2 h**, design §4.3). This relies on Zigbee2MQTT's `cache_state` (on by default), which repeats `heat_required` in every state message of the head. |
 
 Rules evaluated: `baseline`, the `relay_shadow_variants` and the **`drive`** rule (last), which is the
 one the drive stage follows.
@@ -155,7 +155,8 @@ configured relay, keyed by its `device` string), plus:
       "wanted": {"baseline": true, "min_rooms_2": false, "hysteresis": true, "drive": true},
       "unknown_reason": null,
       "rooms": [{"room_id": "<room_id>", "name": "<room>", "linked": true, "calling": true,
-                 "resolved_by": "store", "heads": 2, "heads_calling": 1, "heads_unknown": 0, "heads_offline": 0}],
+                 "resolved_by": "store", "heads": 2, "heads_calling": 1, "heads_unknown": 0, "heads_offline": 0,
+                 "heads_adaptation_only": 0}],
       "stats": {},
       "variants": {},
       "drive": {

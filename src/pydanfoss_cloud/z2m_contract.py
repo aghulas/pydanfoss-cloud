@@ -13,8 +13,10 @@ Used on both sides of the Mosquitto broker:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
+from .const import SETPOINT_MAX, SETPOINT_MIN
 from .decode import DanfossDevice
 
 # Known Danfoss models across Zigbee2MQTT and Tuya path 1a.
@@ -298,6 +300,74 @@ def _build_id(value: Any) -> str | None:
     return None
 
 
+# Zigbee2MQTT ``adaptation_run_status`` values (attribute 0x404D, bitmap: 1 in progress, 2 found,
+# 4 lost) that mean "a run is going on now"; ``danfoss2mqtt`` may carry the raw number.
+_ADAPTATION_RUNNING_TEXT = frozenset({"in_progress", "lost_in_progress"})
+_ADAPTATION_RUNNING_RAW = frozenset({1, 5})
+# How far above its setpoint (°C) the room must be before an adapting head's demand is discounted.
+# The head's own regulation offset, when positive, is added; not reported, its largest value is.
+ADAPTATION_MARGIN_C = 2.0
+MAX_REGULATION_OFFSET_C = 2.5
+# A measured temperature outside this range (°C) is not trusted (sensor fault, "invalid" marker).
+_PLAUSIBLE_TEMPERATURE_C = (0.0, 50.0)
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def is_adaptation_only(payload: Mapping[str, Any]) -> bool:
+    """Whether a head's heat demand comes from its adaptation run alone (pure, one state message).
+
+    During an adaptation run the head opens its valve and reports ``heat_required`` to learn the
+    valve's characteristic, whatever the room needs. True only when this message proves all of:
+
+    - a run is in progress;
+    - the measured temperature is at least ``ADAPTATION_MARGIN_C`` above the active setpoint, plus
+      the regulation offset (``regulation_setpoint_offset``) when it raises the target;
+    - no preheat can explain the demand: during a preheat the active setpoint may still be the
+      setback. ``programming_operation_mode`` must say that preheat is not enabled; a false
+      ``preheat_status`` is not enough, since Zigbee2MQTT configures no report for it;
+    - the temperature is the room's: with ``radiator_covered`` the head's own sensor is too close to
+      the radiator, so an external measurement is required. Whenever one is present, the lower of
+      the two temperatures is used.
+
+    Anything missing, unreadable or closer to the setpoint gives False: the demand then counts.
+    """
+    status = payload.get("adaptation_run_status")
+    if isinstance(status, str):
+        running = status.strip().lower() in _ADAPTATION_RUNNING_TEXT
+    else:
+        running = _number(status) in _ADAPTATION_RUNNING_RAW
+    if not running:
+        return False
+
+    if programming_mode_from_z2m(payload.get("programming_operation_mode"))[1] is not False:
+        return False
+    if payload.get("preheat_status") not in (None, False):
+        return False
+
+    setpoint = _number(payload.get("occupied_heating_setpoint"))
+    temperature = _number(payload.get("local_temperature"))
+    if setpoint is None or temperature is None:
+        return False
+    external_raw = _number(payload.get("external_measured_room_sensor"))  # 0.01 °C, -8000 = off
+    external = None if external_raw is None or external_raw <= -8000 else external_raw / 100
+    if external is None and payload.get("radiator_covered") not in (None, False):
+        return False
+    low, high = _PLAUSIBLE_TEMPERATURE_C
+    readings = [temperature] if external is None else [temperature, external]
+    if not all(low <= t <= high for t in readings):
+        return False
+    if not SETPOINT_MIN <= setpoint <= SETPOINT_MAX:
+        return False
+    offset = _number(payload.get("regulation_setpoint_offset"))
+    raised = MAX_REGULATION_OFFSET_C if offset is None else max(0.0, offset)
+    return min(readings) >= setpoint + raised + ADAPTATION_MARGIN_C
+
+
 def decode_z2m_state(
     dev: DanfossDevice,
     payload: dict[str, Any],
@@ -389,6 +459,8 @@ def decode_z2m_state(
         dev.min_setpoint = float(payload["min_heat_setpoint_limit"])
     if "heat_required" in payload and payload["heat_required"] is not None:
         dev.heat_request = bool(payload["heat_required"])
+    # Judged on this message alone: a partial one (a new setpoint, say) drops an earlier True.
+    dev.adaptation_only = is_adaptation_only(payload)
     if "mounted_mode_active" in payload and payload["mounted_mode_active"] is not None:
         dev.mounting = bool(payload["mounted_mode_active"])
 
@@ -506,6 +578,7 @@ __all__ = [
     "encode_z2m_descriptor",
     "encode_z2m_set_command",
     "encode_z2m_state",
+    "is_adaptation_only",
     "programming_mode_from_z2m",
     "programming_mode_to_z2m",
     "window_open_internal_text",

@@ -24,7 +24,7 @@ added: the coordinator only subscribes to `<source>/#` on the broker it already 
 | `<source>/bridge/devices` | heads and relays; a head's Tuya room from `danfoss.room_id`; a relay's home from `danfoss.home_id` |
 | `<source>/bridge/rooms` | schedule groups, used only to match a room **by name** when the bridge publishes no `danfoss.room_id` |
 | `<source>/bridge/relays` | relay → `[{room_id, name, linked}]` (Tuya rooms) |
-| `<source>/<head>` | `heat_required` (DP 162), the only signal that votes |
+| `<source>/<head>` | `heat_required` (DP 162), the only signal that votes; `adaptation_run_status`, `local_temperature`, `occupied_heating_setpoint`, `preheat_status` / `programming_operation_mode`, `radiator_covered`, `external_measured_room_sensor`, `regulation_setpoint_offset` only serve to discount an adaptation run |
 | `<source>/<relay>` | `state` / `relay_on` (DP 1), the reported relay state |
 | `<source>/<device>/availability` | an offline head does not vote; an offline relay is unknown |
 
@@ -49,6 +49,22 @@ an isolated head is what kept a relay ON in December, so the comparison is meani
   bridge leaves the key out when a poll did not read DP 162. It is *idle* when online, fresh and false. It is *offline* (no vote) when
   its availability or descriptor says so. Anything else is *unknown*. `pi_heating_demand` and
   `running_state` do not vote.
+- **Adaptation run.** To learn its valve, a head opens it and reports `heat_required` whatever the
+  room needs. Its demand is discounted (the head is *idle*, and counted in `heads_adaptation_only`)
+  only when **one** state message proves all of the following (`z2m_contract.is_adaptation_only`):
+  - `adaptation_run_status` is `in_progress` or `lost_in_progress`;
+  - `local_temperature` is at least **2 °C above** `occupied_heating_setpoint`, plus
+    `regulation_setpoint_offset` when positive (2.5 °C, its maximum, when not reported);
+  - preheat is not enabled: `programming_operation_mode` is `setpoint` or `schedule`, and
+    `preheat_status` is not true. During a preheat the active setpoint may still be the setback, and
+    a false `preheat_status` proves nothing (Zigbee2MQTT configures no report for it). So a head in
+    `schedule_with_preheat` is never discounted; one held at a holiday setpoint is;
+  - `radiator_covered` is not true, unless `external_measured_room_sensor` holds a value. When it
+    does, the lower of the two temperatures is used.
+
+  Otherwise the demand counts: a value missing, a temperature near the setpoint, a room below it.
+  So an adaptation run in a room close to its setpoint still calls. The head is idle rather than
+  unknown because an unknown demand ends in the drive stage's fail state (ON).
 - **Linked room.** It calls when one head calls. It is idle when every voting head is idle.
   Otherwise it is unknown: an unknown head, every head offline, or the room not resolved by name. Unlinked
   rooms are listed but never vote.
@@ -65,7 +81,8 @@ an isolated head is what kept a relay ON in December, so the comparison is meani
 | `min_rooms_2` | 2 | 0 | 0 | 0 | 0 | "More than one room" (design §8, question 8) |
 | `hysteresis` | 1 | 120 | 900 | 600 | 300 | The starting values of the design, §4.3 |
 
-`baseline` is always evaluated and always first. It is the rule compared with the cloud. The
+`baseline` is always evaluated and always first. It is the rule compared with the cloud, except that
+adaptation runs are discounted: a relay the cloud switches on for one shows as a disagreement. The
 other variants come from `relay_shadow_variants`.
 
 ## Statistics (time-weighted)
@@ -117,7 +134,8 @@ add-on uses `danfoss_rooms`. The topic is republished on every decision change, 
       "unknown_reason": null,
       "rooms": [
         {"room_id": "<Tuya room id>", "name": "<room>", "linked": true, "calling": true,
-         "resolved_by": "room_id", "heads": 2, "heads_calling": 1, "heads_unknown": 0, "heads_offline": 0},
+         "resolved_by": "room_id", "heads": 2, "heads_calling": 1, "heads_unknown": 0, "heads_offline": 0,
+         "heads_adaptation_only": 0},
         {"room_id": "<Tuya room id>", "name": "<room>", "linked": false}
       ],
       "stats": {
