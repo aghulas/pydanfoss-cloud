@@ -62,6 +62,13 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `room_coordinator`: a running holiday can be edited (`holiday/set` with its
+  `holiday_id`). A new temperature is sent once to the rooms it holds; a room taken off the list, or
+  a start moved to the future, sends the rooms back to their schedule (they stayed at the holiday
+  temperature, a removed room even after the end). A room set by hand since is left as it is. An
+  edit that must write to a room none of whose heads is reported yet is refused, nothing changed.
+  Holidays that overlap on a room: leaving one (end, `holiday/cancel` or edit) puts the room on the
+  other running one instead of its schedule, so one holiday can replace several without heating.
 - **0.17.0** — `room_coordinator`, `room_store`, `room_view`: new request `room/set-home`, which
   records the home (building) of existing rooms: `room_ids` (or `room_id`), `home_id` (`null` clears
   it) and an optional `home_name`. All or nothing, and a label only: nothing is written to a head.
