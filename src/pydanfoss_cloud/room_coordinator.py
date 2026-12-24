@@ -39,7 +39,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -544,8 +544,17 @@ class RoomCoordinator:
                         )
                     )
                 if self._reconcile_drift:
+                    held = room
+                    if room.settings_pending:
+                        # The one-off job sends these (this tick, or once every member is online).
+                        held = replace(
+                            room,
+                            desired={
+                                k: v for k, v in room.desired.items() if k not in ROOM_SETTING_KEYS
+                            },
+                        )
                     reconcile_writes.extend(
-                        self._reconcile.evaluate_room(room, members, now=mono, wall_now=wall)
+                        self._reconcile.evaluate_room(held, members, now=mono, wall_now=wall)
                     )
                 if self._propagate_window_open:
                     window_writes.extend(self._windows.evaluate_room(room, members, now=mono))
@@ -1829,6 +1838,9 @@ class RoomCoordinator:
                 and (dev.preheat is None or "preheat" in drifts)
             ):
                 kw["preheat"] = cleaned["preheat"]
+            for key in ("exercise_day", "exercise_time"):
+                if key in cleaned and (getattr(dev, key) is None or key in drifts):
+                    kw[key] = cleaned[key]
             return encode_z2m_set_command(**kw) if kw else {}
 
         def _head_matches(cur: DanfossDevice) -> bool:
@@ -1845,6 +1857,11 @@ class RoomCoordinator:
                 return False
             if "max_setpoint" in cleaned and (
                 cur.max_setpoint is None or abs(cur.max_setpoint - cleaned["max_setpoint"]) > 0.1
+            ):
+                return False
+            if any(
+                key in cleaned and getattr(cur, key) != cleaned[key]
+                for key in ("exercise_day", "exercise_time")
             ):
                 return False
             return not (

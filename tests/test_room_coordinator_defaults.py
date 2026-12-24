@@ -86,6 +86,7 @@ def _start(
     *,
     defaults: dict[str, Any] | None = None,
     armed: tuple[str, ...] = (),
+    reconcile_drift: bool = False,
 ) -> tuple[FakeTransport, RoomCoordinator, RoomStore]:
     store = store if store is not None else RoomStore()
     tx = FakeTransport(echo=True)
@@ -99,6 +100,7 @@ def _start(
         setpoint_retries=0,
         tick_interval_s=0.0,
         relay_shadow=False,
+        reconcile_drift=reconcile_drift,
     )
     coord.start()
     tx.inject("zigbee2mqtt/bridge/devices", [_desc("head_a", "0xA1"), _desc("head_b", "0xA2")])
@@ -200,7 +202,7 @@ def test_invalid_override_creates_nothing() -> None:
     assert "min_setpoint" in reply["error"]
     assert len(store) == 0
     assert _create(tx, apply_defaults="no")["status"] == "error"
-    assert _create(tx, settings={"exercise_day": "monday"})["status"] == "error"
+    assert _create(tx, settings={"viewing_direction": True})["status"] == "error"
     assert len(store) == 0
 
 
@@ -278,3 +280,89 @@ def test_preheat_from_the_template_waits_for_a_schedule() -> None:
     assert tx.sets()  # the bound is sent
     assert not any("programming_operation_mode" in b for _t, b in tx.sets())
     assert tx.response("room/apply-defaults")["settings"] == {"max_setpoint": 22.0}
+
+
+def test_preheat_waits_for_a_schedule_with_drift_reconciliation_on() -> None:
+    """Drift reconciliation must not send the ``preheat`` the one-off job holds back."""
+    tx, coord, _store = _start(
+        defaults={"preheat": True, "max_setpoint": 22.0}, armed=("r1",), reconcile_drift=True
+    )
+    for head in ("head_a", "head_b"):
+        tx.inject(f"zigbee2mqtt/{head}", {"programming_operation_mode": "setpoint"})
+    _create(tx)
+    for _ in range(3):
+        coord.tick()
+        _join(coord)
+    assert not any("programming_operation_mode" in b for _t, b in tx.sets())
+    # One write per head: the reconciler does not repeat what the job sends.
+    assert len(tx.sets()) == 2
+
+
+def test_drift_reconciliation_waits_for_the_pending_settings() -> None:
+    tx, coord, store = _start(armed=("r1",), reconcile_drift=True)
+    _create(tx)
+    store.update_desired("r1", {"setpoint": 19.0})
+    tx.inject("zigbee2mqtt/head_a", {"occupied_heating_setpoint": 17.0})
+    tx.inject("zigbee2mqtt/head_b/availability", "offline")
+    coord.tick()
+    assert store.get("r1").settings_pending is True
+    # Only the setting keys wait; the rest of the desired state is still held.
+    assert tx.sets() == [("zigbee2mqtt/head_a/set", {"occupied_heating_setpoint_scheduled": 19.0})]
+
+
+# --- weekly valve exercise ---------------------------------------------------------------------
+
+SITE = {"max_setpoint": 22.0, "exercise_day": "saturday", "exercise_time": "10:00"}
+
+
+def test_exercise_from_the_template_with_a_room_exception() -> None:
+    tx, coord, store = _start(defaults=SITE, armed=("r1",))
+    _create(tx, settings={"exercise_day": "wednesday"})
+    assert store.get("r1").desired == {**SITE, "exercise_day": "wednesday"}
+    coord.tick()
+    _join(coord)
+    want = {
+        "max_heat_setpoint_limit": 22.0,
+        "day_of_week": "wednesday",
+        "trigger_time": "10:00",
+    }
+    assert [b for _t, b in tx.sets()] == [want, want]
+    assert tx.response("room/apply-defaults")["job_status"] == "applied"
+
+
+def test_numeric_exercise_time_refused_everywhere() -> None:
+    with pytest.raises(ValueError, match="exercise_time"):
+        validate_default_room_settings({"exercise_time": 600})
+    tx, _coord, store = _start(defaults=SITE, armed=("r1",))
+    assert _create(tx, settings={"exercise_time": 600})["status"] == "error"
+    assert len(store) == 0
+
+
+def _set_settings(tx: FakeTransport, coord: RoomCoordinator, **settings: Any) -> dict[str, Any]:
+    payload = {"room_id": "r1", "settings": settings}
+    tx.inject(f"{BASE}/bridge/request/room/set-settings", payload)
+    _join(coord)
+    return tx.response("room/set-settings")
+
+
+def test_set_settings_on_an_existing_room_writes_only_what_differs() -> None:
+    tx, coord, store = _start(defaults={}, armed=("r1",))
+    _create(tx)
+    exercise = {"day_of_week": "saturday", "trigger_time": "10:00"}
+    tx.inject("zigbee2mqtt/head_a", exercise)
+    tx.inject("zigbee2mqtt/head_b", {**exercise, "trigger_time": "undefined"})
+    reply = _set_settings(tx, coord, exercise_day="saturday", exercise_time="10:00")
+    assert reply["job_status"] == "applied"
+    assert tx.sets() == [("zigbee2mqtt/head_b/set", {"trigger_time": "10:00"})]
+    assert store.get("r1").desired == {"exercise_day": "saturday", "exercise_time": "10:00"}
+
+
+def test_set_settings_reports_a_head_that_did_not_take_the_exercise() -> None:
+    tx, coord, _store = _start(defaults={}, armed=("r1",))
+    _create(tx)
+    tx.echo = False
+    for head in ("head_a", "head_b"):
+        tx.inject(f"zigbee2mqtt/{head}", {"trigger_time": "undefined"})
+    reply = _set_settings(tx, coord, exercise_time="10:00")
+    assert reply["job_status"] != "applied"
+    assert all(h["status"] != "applied" for h in reply["heads"])

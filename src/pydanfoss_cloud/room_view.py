@@ -28,6 +28,8 @@ _SIMPLE_DRIFT_ATTRS: dict[str, str] = {
     "min_setpoint": "min_setpoint",
     "child_lock": "child_lock",
     "window_detection": "window_detection",
+    "exercise_day": "exercise_day",
+    "exercise_time": "exercise_time",
 }
 
 # Heat-demand message validity: a consumer treats an older (or missing) message as "unknown"

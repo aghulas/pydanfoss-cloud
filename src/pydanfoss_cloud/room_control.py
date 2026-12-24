@@ -314,6 +314,10 @@ class ReconcileTracker:
                 continue
 
             drifts = member_drift_keys(room, dev, now=wall_now)
+            if room.schedule is None and "preheat" in drifts:
+                # ``preheat`` is a programming mode: written now, it would start whatever schedule
+                # the head holds (the factory one on a new head). ``set-schedule`` applies it.
+                drifts.remove("preheat")
             key = (room.room_id, norm)
             if not drifts:
                 self._states.pop(key, None)
@@ -370,6 +374,9 @@ def _build_reconcile_payload(
         kwargs["min_setpoint"] = float(desired["min_setpoint"])
     if "max_setpoint" in drifts:
         kwargs["max_setpoint"] = float(desired["max_setpoint"])
+    for exercise_key in ("exercise_day", "exercise_time"):
+        if exercise_key in drifts:
+            kwargs[exercise_key] = desired[exercise_key]
     if "mode" in drifts:
         norm_mode = str(desired["mode"]).strip().lower()
         if norm_mode == "schedule":
