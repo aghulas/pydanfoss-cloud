@@ -84,6 +84,17 @@ pip install -e '.[local,mqtt]'         # development install from the repository
   `trigger_time`, read back, compared for drift and reconciled. Any other form is refused: a number
   makes Zigbee2MQTT write "undefined", which silently disables the exercise. During daylight saving
   time the exercise can be an hour off (the head keeps standard time). Zigbee2MQTT rooms only.
+- **Unreleased** — `z2m_contract`, `relay_shadow`, `relay_z2m`, `room_view`: a head that runs its
+  valve adaptation no longer counts as a heat demand of its own. `is_adaptation_only` discounts it
+  only when one state message proves it: `adaptation_run_status` in progress, measured temperature
+  at least 2 °C (plus a positive regulation offset) above the active setpoint, preheat not
+  enabled (a head in `schedule_with_preheat` is never discounted), and a temperature that is the
+  room's (radiator not covered, or an external measurement). In every other case, a missing value
+  included, the demand counts as before. A discounted head is idle, not unknown (unknown ends in
+  the relay's fail state, ON). New keys:
+  `heads_adaptation_only` per room in `bridge/relays` and `bridge/relay_shadow`, and
+  `rooms_discounted` (`group_id`, `name`, `heads`, `reason: "adaptation_run"`) in
+  `bridge/heat_demand`. `max_valve` stays the measured opening.
 - **0.15.0** — `room_coordinator` / `room_store`: arm and disarm a room **without
   restarting** the add-on. New requests `<base>/bridge/request/room/arm` and `room/disarm`,
   `{"room_id": ...}` or `{"room_ids": [...]}` (a batch is one request, all or nothing), with
