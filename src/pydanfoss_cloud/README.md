@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Unreleased** — `room_coordinator` / `room_store`: site template of room settings. Option
+- **0.16.0** — `room_coordinator` / `room_store`: site template of room settings. Option
   `default_room_settings` (object, empty by default = unchanged behaviour; CLI
   `--default-room-settings JSON`, env `DANFOSS_DEFAULT_ROOM_SETTINGS`), keys of
   `write_job.ROOM_SETTING_KEYS` (`child_lock`, `window_detection`, `min_setpoint`,
@@ -78,13 +78,13 @@ pip install -e '.[local,mqtt]'         # development install from the repository
   room without a schedule (it would start the head's factory one). A room that already exists is
   never changed by the template: send it `room/set-settings` (heads that already match get no
   write).
-- **Unreleased** — `write_job` / `z2m_contract` / `room_view`: weekly valve exercise in the room
+- **0.16.0** — `write_job` / `z2m_contract` / `room_view`: weekly valve exercise in the room
   settings. `exercise_day` (`monday` … `sunday`) and `exercise_time` (**text** `"HH:MM"`), accepted
   by `room/set-settings`, `room/create` and `default_room_settings`, written as `day_of_week` /
   `trigger_time`, read back, compared for drift and reconciled. Any other form is refused: a number
   makes Zigbee2MQTT write "undefined", which silently disables the exercise. During daylight saving
   time the exercise can be an hour off (the head keeps standard time). Zigbee2MQTT rooms only.
-- **Unreleased** — `z2m_contract`, `relay_shadow`, `relay_z2m`, `room_view`: a head that runs its
+- **0.16.0** — `z2m_contract`, `relay_shadow`, `relay_z2m`, `room_view`: a head that runs its
   valve adaptation no longer counts as a heat demand of its own. `is_adaptation_only` discounts it
   only when one state message proves it: `adaptation_run_status` in progress, measured temperature
   at least 2 °C (plus a positive regulation offset) above the active setpoint, preheat not
@@ -95,6 +95,10 @@ pip install -e '.[local,mqtt]'         # development install from the repository
   `heads_adaptation_only` per room in `bridge/relays` and `bridge/relay_shadow`, and
   `rooms_discounted` (`group_id`, `name`, `heads`, `reason: "adaptation_run"`) in
   `bridge/heat_demand`. `max_valve` stays the measured opening.
+- **0.15.2** — `room_coordinator` / `relay_z2m` / `z2m_contract`: the relay state retained on the
+  broker is kept at startup, and `BRL01` (the Zigbee model id of the `014G2479`) is classified as a
+  boiler relay, no longer as a head.
+- **0.15.1** — `z2m_contract`: `014G2479` recognized as a boiler relay model.
 - **0.15.0** — `room_coordinator` / `room_store`: arm and disarm a room **without
   restarting** the add-on. New requests `<base>/bridge/request/room/arm` and `room/disarm`,
   `{"room_id": ...}` or `{"room_ids": [...]}` (a batch is one request, all or nothing), with
