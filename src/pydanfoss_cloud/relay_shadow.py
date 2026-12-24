@@ -12,17 +12,18 @@ topic. Payload contract: ``docs/relay-shadow.md``.
 
 Decision rule (``relay_demand``), three-valued and never guessed:
 
-- a head *calls* when it is online, its reading is fresh and ``heat_required`` (DP 162) is True;
-  it is *idle* when online, fresh and False; an offline head does not vote; anything else (stale,
-  never reported) is *unknown*;
+- a head *calls* when it is online, its reading is fresh and ``heat_required`` (DP 162) is True,
+  unless that demand is proven to come from its adaptation run alone
+  (``z2m_contract.is_adaptation_only``: it is then idle); it is *idle* when online, fresh and
+  False; an offline head does not vote; anything else (stale, never reported) is *unknown*;
 - a linked room calls when one of its heads calls; it is idle when every voting head is idle;
   otherwise (no voting head, a head unknown, the room not resolved to heads) it is unknown;
 - the relay is wanted ON when at least ``min_rooms_calling`` rooms call, OFF when even every
   unknown room calling would not reach that number, and unknown otherwise.
 
 The baseline (``min_rooms_calling = 1``, no delay) is the rule observed on the real cloud relays
-(on as soon as one head of the linked rooms asks for heat). Variants add a room threshold and
-on/off delays and minimum hold times (``step_decision``).
+(on as soon as one head of the linked rooms asks for heat), minus the adaptation runs. Variants
+add a room threshold and on/off delays and minimum hold times (``step_decision``).
 """
 
 from __future__ import annotations
@@ -141,14 +142,23 @@ def parse_rules(raw: Any) -> tuple[RelayRule, ...]:
 
 
 def head_vote(
-    *, online: bool, heat_required: bool | None, age_s: float | None, stale_s: float
+    *,
+    online: bool,
+    heat_required: bool | None,
+    age_s: float | None,
+    stale_s: float,
+    adaptation_only: bool = False,
 ) -> bool | None | str:
-    """One head's vote: True (calls), False (idle), ``"offline"`` (no vote), None (unknown)."""
+    """One head's vote: True (calls), False (idle), ``"offline"`` (no vote), None (unknown).
+
+    ``adaptation_only`` turns a call into idle, never into unknown: an unknown demand would end in
+    the drive stage's fail state (ON). An offline or stale head is unaffected by it.
+    """
     if not online:
         return "offline"
     if heat_required is None or age_s is None or age_s > stale_s:
         return None
-    return bool(heat_required)
+    return bool(heat_required) and not adaptation_only
 
 
 def room_demand(votes: Iterable[bool | None | str]) -> bool | None:
@@ -477,7 +487,11 @@ class RelayShadow:
         online = head.dev.online and head.available is not False
         age = None if head.seen_at is None else now - head.seen_at
         return head_vote(
-            online=online, heat_required=head.dev.heat_request, age_s=age, stale_s=self._stale_s
+            online=online,
+            heat_required=head.dev.heat_request,
+            age_s=age,
+            stale_s=self._stale_s,
+            adaptation_only=head.dev.adaptation_only,
         )
 
     def _relay_real(self, relay: _Device | None, now: float) -> tuple[bool | None, str | None]:
@@ -578,6 +592,12 @@ class RelayShadow:
                         "heads_calling": sum(1 for v in votes if v is True),
                         "heads_unknown": sum(1 for v in votes if v is None),
                         "heads_offline": sum(1 for v in votes if v == "offline"),
+                        # Heads asking for heat whose demand is discounted (adaptation run).
+                        "heads_adaptation_only": sum(
+                            1
+                            for h, v in zip(heads or [], votes, strict=True)
+                            if v is False and h.dev.heat_request
+                        ),
                     }
                 )
             rooms_view.append(view)

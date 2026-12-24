@@ -194,6 +194,9 @@ class DanfossDevice:
     # Zigbee2MQTT `radiator_covered` (True = room-sensor mode, False = offset mode); None = unknown
     radiator_covered: bool | None = None
     heat_request: bool | None = None  # DP 162 heat_supply_request
+    # True when the head's last state message shows an adaptation run in a room clearly above its
+    # setpoint (``z2m_contract.is_adaptation_only``): its open valve is then not a heat demand.
+    adaptation_only: bool = False
     window_open: bool | None = None  # DP 25 window_state
     # Raw Zigbee2MQTT `window_open_internal` enum (e.g. "open", "external_open", "closed")
     window_open_internal: str | None = None

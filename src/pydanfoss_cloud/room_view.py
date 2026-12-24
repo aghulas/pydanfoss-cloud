@@ -270,18 +270,30 @@ def build_holidays_view(
     return out
 
 
-def _room_calls_for_heat(members: list[DanfossDevice]) -> tuple[bool, float]:
-    """Whether a room calls for heat, and its highest valve opening, from online members."""
+# ``reason`` of a ``rooms_discounted`` entry: the only one today.
+DISCOUNT_ADAPTATION = "adaptation_run"
+
+
+def _room_calls_for_heat(members: list[DanfossDevice]) -> tuple[bool, float, int]:
+    """Whether a room calls for heat, its highest valve opening, and how many heads are discounted.
+
+    From online members. A head is discounted when it would call but only runs its adaptation
+    (``DanfossDevice.adaptation_only``). The valve opening stays the measured one.
+    """
     calling = False
+    discounted = 0
     max_valve = 0.0
     for dev in members:
         if not dev.online:
             continue
         if dev.heat_request or dev.heating:
-            calling = True
+            if dev.adaptation_only:
+                discounted += 1
+            else:
+                calling = True
         if dev.valve_opening is not None:
             max_valve = max(max_valve, float(dev.valve_opening))
-    return calling, max_valve
+    return calling, max_valve, discounted
 
 
 def build_heat_demand(
@@ -294,22 +306,37 @@ def build_heat_demand(
     """Aggregate per-room heat demand into the ``bridge/heat_demand`` object (§5.7).
 
     ``room_members`` maps room_id -> its reported member devices. A room calls for heat when any
-    online member reports ``heat_required`` or an open valve. The message carries a timestamp and a
-    validity window so a consumer can treat a stale or missing message as "unknown".
+    online member reports ``heat_required`` or an open valve, unless that member only runs its
+    adaptation (``z2m_contract.is_adaptation_only``). ``rooms_discounted`` lists the rooms holding
+    such members, with their number and the reason; a room is in both lists when another of its
+    members really calls. ``max_valve`` is the measured opening, discounted heads included. The
+    message carries a timestamp and a validity window so a consumer can treat a stale or missing
+    message as "unknown".
     """
     names = room_names or {}
     rooms_calling: list[dict[str, Any]] = []
+    rooms_discounted: list[dict[str, Any]] = []
     overall_max = 0.0
     for room_id, members in room_members.items():
-        calling, max_valve = _room_calls_for_heat(members)
+        calling, max_valve, discounted = _room_calls_for_heat(members)
         overall_max = max(overall_max, max_valve)
         if calling:
             rooms_calling.append(
                 {"group_id": room_id, "name": names.get(room_id, room_id), "valve": max_valve}
             )
+        if discounted:
+            rooms_discounted.append(
+                {
+                    "group_id": room_id,
+                    "name": names.get(room_id, room_id),
+                    "heads": discounted,
+                    "reason": DISCOUNT_ADAPTATION,
+                }
+            )
     return {
         "calling": bool(rooms_calling),
         "rooms_calling": rooms_calling,
+        "rooms_discounted": rooms_discounted,
         "max_valve": overall_max,
         "ts": int(now if now is not None else time.time()),
         "valid_for_s": valid_for_s,

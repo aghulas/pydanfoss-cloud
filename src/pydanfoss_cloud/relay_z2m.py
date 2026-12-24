@@ -382,6 +382,7 @@ class Z2mRelayShadow(RelayShadow):
                     item.dev.relay_on = None
                 else:
                     item.dev.heat_request = None
+                    item.dev.adaptation_only = False
 
     # --- resolution -----------------------------------------------------------------------------
 
