@@ -58,6 +58,8 @@ class CoordinatorRoom:
     - ``settings_pending`` marks room settings (site defaults merged at ``room/create``) stored in
       ``desired`` but not yet sent to the heads: the coordinator sends them once, at the first tick
       where the room is armed and every member is online.
+    - ``home_id`` / ``home_name`` label the home (building) the room belongs to. The name is kept
+      here because the Danfoss account no longer gives it once the home has left the account.
     """
 
     room_id: str
@@ -69,6 +71,7 @@ class CoordinatorRoom:
     desired: dict[str, Any] = field(default_factory=dict)
     schedule: dict[str, Any] | None = None
     settings_pending: bool = False
+    home_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -83,6 +86,8 @@ class CoordinatorRoom:
         }
         if self.settings_pending:
             out["settings_pending"] = True
+        if self.home_name:
+            out["home_name"] = self.home_name
         return out
 
     @classmethod
@@ -107,6 +112,7 @@ class CoordinatorRoom:
             desired=desired,
             schedule=dict(schedule) if schedule is not None else None,
             settings_pending=bool(raw.get("settings_pending", False)),
+            home_name=(str(raw["home_name"]).strip() or None) if raw.get("home_name") else None,
         )
 
 
@@ -264,6 +270,7 @@ class RoomStore:
         room_id: str | None = None,
         desired: Mapping[str, Any] | None = None,
         settings_pending: bool = False,
+        home_name: str | None = None,
     ) -> CoordinatorRoom:
         name = (name or "").strip()
         prefix = (prefix or "").strip().rstrip("/")
@@ -285,6 +292,7 @@ class RoomStore:
             sensor=(sensor or None),
             desired=dict(desired or {}),
             settings_pending=settings_pending,
+            home_name=(home_name or None),
         )
         self._rooms[rid] = room
         self.save()
@@ -299,13 +307,21 @@ class RoomStore:
         self.save()
         return room
 
-    def set_home(self, room_ids: Iterable[str], home_id: str | None) -> list[CoordinatorRoom]:
-        """Record the home (building) existing rooms belong to; all or nothing.
+    def set_home(
+        self, room_ids: Iterable[str], home_id: str | None, home_name: str | None = None
+    ) -> list[CoordinatorRoom]:
+        """Record the home (building) existing rooms belong to, and its name; all or nothing.
+
+        Without ``home_name``, a room that stays in the same home keeps the name it had.
 
         A label only: it changes nothing else in the room and writes nothing to a head.
         """
         ids = self._clean_ids(room_ids)
-        rooms = [replace(self.get(rid), home_id=home_id) for rid in ids]  # raise if unknown
+        rooms = []
+        for rid in ids:
+            room = self.get(rid)  # raise if unknown
+            kept = room.home_name if home_id is not None and room.home_id == home_id else None
+            rooms.append(replace(room, home_id=home_id, home_name=home_name or kept))
         for room in rooms:
             self._rooms[room.room_id] = room
         self.save()
