@@ -634,9 +634,13 @@ class RoomCoordinator:
             # demand heartbeat). This is where state/availability changes are flushed.
             self.republish()
 
-        self._tick_schedule_watch(mono)
         self._tick_relay_shadow(mono, wall)
         self._tick_relays_z2m(mono, wall)
+        # Last, and on its own: a fault in this optional reading must never hold a boiler relay.
+        try:
+            self._tick_schedule_watch(mono)
+        except Exception:
+            _LOGGER.exception("room coordinator: schedule watch failed, next try at the next tick")
         self._last_tick_mono = mono
 
         return {
@@ -918,7 +922,7 @@ class RoomCoordinator:
                     self._fleet[addr] = dev
                 self._friendly_to_addr[friendly] = addr
                 self._addr_to_friendly[addr] = friendly
-                if exposes_day_writes(entry):
+                if self._schedule_day_writes and exposes_day_writes(entry):
                     self._day_write_heads.add(addr)
                 else:
                     self._day_write_heads.discard(addr)
