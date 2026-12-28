@@ -22,7 +22,7 @@ edge, reconciliation) writes ``occupied_heating_setpoint_scheduled`` (no aggress
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -365,6 +365,38 @@ def build_z2m_schedule_payloads(
             }
         )
     return canonical, payloads
+
+
+def exposes_day_writes(entry: Mapping[str, Any]) -> bool:
+    """True when a ``bridge/devices`` entry has the seven writable ``schedule_<day>`` texts."""
+    definition = entry.get("definition")
+    exposes = definition.get("exposes") if isinstance(definition, Mapping) else None
+    writable = {
+        e.get("property")
+        for e in (exposes if isinstance(exposes, list) else [])
+        if isinstance(e, Mapping) and isinstance(e.get("access"), int) and e["access"] & 2
+    }
+    return all(f"schedule_{day}" in writable for day in Z2M_SCHEDULE_DAY_NAMES.values())
+
+
+def day_text(steps: Iterable[tuple[int, float]]) -> str:
+    """``(minutes, °C)`` steps as Zigbee2MQTT writes a day: ``"00:00/17 08:00/21"``."""
+    return " ".join(f"{m // 60:02d}:{m % 60:02d}/{c:g}" for m, c in steps)
+
+
+def day_write_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Turn ``weekly_schedule`` into ``schedule_<day>`` texts.
+
+    Zigbee2MQTT (2.14.4 or later) keeps such a write for a sleeping head, while a failed
+    ``weekly_schedule`` is dropped. Any other key is left as it is.
+    """
+    out = dict(payload)
+    week = out.pop("weekly_schedule", None)
+    if week is None:
+        return out
+    text = day_text((t["transition_time"], t["heat_setpoint"]) for t in week["transitions"])
+    out.update({f"schedule_{day}": text for day in week["dayofweek"]})
+    return out
 
 
 # --- Stage 5: room-wide settings validation ----------------------------------------------------
