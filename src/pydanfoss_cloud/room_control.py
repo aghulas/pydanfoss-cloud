@@ -44,6 +44,10 @@ SENSOR_DISABLED_C = -80.0  # encodes to -8000 (0.01 °C)
 LOAD_MEAN_DELTA = 25
 LOAD_MEAN_REFRESH_S = 900.0  # 15 min
 LOAD_DISABLED_RAW = -8000
+# Danfoss Feature Catalogue AU417130778872 §2.2: the gateway must discard estimates below -500 (down
+# to -8000, invalid/inactive) and older than 90 min, then average the other heads of the room.
+LOAD_ESTIMATE_MIN_VALID = -500
+LOAD_ESTIMATE_MAX_AGE_S = 5400.0  # 90 min
 
 # Radio budget (§5.8)
 TELEMETRY_MIN_INTERVAL_S = 300.0  # at most one telemetry write per head every 5 min
@@ -83,10 +87,15 @@ class RoomTelemetryTracker:
         self._sensor_last_seen: dict[str, float] = {}
         self._sensor_feeds: dict[str, _HeadSensorFeed] = {}
         self._load_feeds: dict[str, _RoomLoadFeed] = {}
+        self._load_last_seen: dict[str, float] = {}
         self._last_head_write: dict[str, float] = {}
 
     def note_sensor_seen(self, sensor_addr: str, now: float) -> None:
         self._sensor_last_seen[normalize_address(sensor_addr)] = now
+
+    def note_load_seen(self, head_addr: str, now: float) -> None:
+        """Record that a head's state message carried its ``load_estimate`` (even unchanged)."""
+        self._load_last_seen[normalize_address(head_addr)] = now
 
     def drop_room(self, room_id: str) -> None:
         self._load_feeds.pop(room_id, None)
@@ -143,17 +152,35 @@ class RoomTelemetryTracker:
         members_by_norm: dict[str, DanfossDevice],
         now: float,
     ) -> int | None:
-        """Return new ``load_room_mean`` if due for ``room``, else ``None`` (§5.6)."""
+        """Return new ``load_room_mean`` if due for ``room``, else ``None`` (§5.6).
+
+        Mean of the valid, recent estimates of the online heads; the others are left out. A room
+        where a head does not have load balancing on is not balanced (an offline head that never
+        reported the setting does not count). With fewer than two usable estimates nothing is sent:
+        per the catalogue, the heads go back to normal mode after 90 min without a mean.
+        """
         if len(room.members) < 2:
             return None
-        resolved: list[DanfossDevice] = []
+        loads: list[int] = []
         for addr in room.members:
             dev = members_by_norm.get(normalize_address(addr))
-            if dev is None or not dev.online or dev.load_balancing_enable is not True:
+            if dev is None:
+                continue
+            if dev.load_balancing_enable is False:
                 return None
-            resolved.append(dev)
+            if not dev.online:
+                continue
+            if dev.load_balancing_enable is not True:
+                return None
+            seen_at = self._load_last_seen.get(normalize_address(addr))
+            if (
+                dev.load_estimate is not None
+                and dev.load_estimate >= LOAD_ESTIMATE_MIN_VALID
+                and seen_at is not None
+                and (now - seen_at) <= LOAD_ESTIMATE_MAX_AGE_S
+            ):
+                loads.append(dev.load_estimate)
 
-        loads = [dev.load_estimate for dev in resolved if dev.load_estimate is not None]
         if len(loads) < 2:
             return None
 
