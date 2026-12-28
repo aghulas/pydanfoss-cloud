@@ -37,7 +37,7 @@ import os
 import signal
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -367,7 +367,9 @@ class RoomCoordinator:
         self._schedule_day_writes = schedule_day_writes
         self._day_write_heads: set[str] = set()
         self._schedule_watch_restored = False
-        self._schedule_watch_publish_from = 0.0
+        self._schedule_watch_publish_from: float | None = None
+        # Rooms with a schedule job running: heads not written yet differ from the store.
+        self._schedule_jobs: Counter[str] = Counter()
 
         self._tick_interval_s = tick_interval_s
         self._max_writes_per_tick = max(0, int(max_writes_per_tick))
@@ -504,7 +506,11 @@ class RoomCoordinator:
         self._tx.subscribe(f"{self._base}/bridge/request/#", self._on_request)
         if self._schedule_watch is not None:
             self._schedule_watch_restored = False
-            self._schedule_watch_publish_from = self._now() + SCHEDULE_WATCH_RESTORE_S
+            self._schedule_watch_publish_from = (
+                None
+                if self._transport_connected() is False
+                else self._now() + SCHEDULE_WATCH_RESTORE_S
+            )
             self._tx.subscribe(f"{self._base}/bridge/schedule_watch", self._on_schedule_watch)
         if self._enable_holidays:
             wall = self._wall_now()
@@ -663,6 +669,8 @@ class RoomCoordinator:
                 return
             if isinstance(payload, dict):
                 self._schedule_watch.restore(payload.get("heads"), now=self._now())
+                if self._fleet:  # else done when ``bridge/devices`` arrives
+                    self._schedule_watch.keep_only(self._fleet)
 
     def _signal_schedule_watch(self, addr: str, reason: str) -> None:
         """Caller holds the lock."""
@@ -687,8 +695,14 @@ class RoomCoordinator:
 
     def _tick_schedule_watch(self, mono: float) -> None:
         """Read at most one suspect head and publish ``bridge/schedule_watch`` on a change."""
-        if self._schedule_watch is None or self._transport_connected() is False:
+        if self._schedule_watch is None:
             return
+        if self._transport_connected() is False:
+            self._schedule_watch_publish_from = None
+            return
+        if self._schedule_watch_publish_from is None:
+            # Counted from the connection, not from ``start()``: the broker may come up later.
+            self._schedule_watch_publish_from = mono + SCHEDULE_WATCH_RESTORE_S
         with self._lock:
             owners: dict[str, CoordinatorRoom] = {}
             readable: set[str] = set()
@@ -699,6 +713,7 @@ class RoomCoordinator:
                     room.room_id in self._armed_rooms
                     and isinstance(sched, Mapping)
                     and bool(sched.get("days"))
+                    and not self._schedule_jobs[room.room_id]
                     and str(room.desired.get("mode") or "schedule").strip().lower() == "schedule"
                 )
                 week = self._stored_week(room) if follows and self._verify_schedule_writes else None
@@ -927,6 +942,8 @@ class RoomCoordinator:
                 else:
                     self._day_write_heads.discard(addr)
 
+            if self._schedule_watch is not None and seen:
+                self._schedule_watch.keep_only(seen)
             for addr in [a for a in self._fleet if a not in seen]:
                 self._fleet.pop(addr, None)
                 self._reported_schedules.pop(addr, None)
@@ -1636,6 +1653,7 @@ class RoomCoordinator:
                 remove_keys=remove_keys,
             )
             self._reconcile.reset_room(room.room_id)
+            self._schedule_jobs[room.room_id] += 1
         self.republish()
 
         if mode == "schedule":
@@ -1655,7 +1673,15 @@ class RoomCoordinator:
             transaction,
         )
 
-    def _run_schedule_job(
+    def _run_schedule_job(self, action: str, room_id: str, *args: Any) -> None:
+        """Run a job counted in ``_schedule_jobs`` by its caller."""
+        try:
+            self._write_schedule(action, room_id, *args)
+        finally:
+            with self._lock:
+                self._schedule_jobs[room_id] -= 1
+
+    def _write_schedule(
         self,
         action: str,
         room_id: str,
@@ -1772,6 +1798,8 @@ class RoomCoordinator:
                 desired_updates["setpoint"] = pause_sp
             self._store.update_desired(room.room_id, desired_updates)
             self._reconcile.reset_room(room.room_id)
+            if day_payloads:
+                self._schedule_jobs[room.room_id] += 1
         self.republish()
 
         if day_payloads:
@@ -1890,6 +1918,8 @@ class RoomCoordinator:
         with self._lock:
             self._store.update_desired(room.room_id, desired_updates, remove_keys=remove_keys)
             self._reconcile.reset_room(room.room_id)
+            if mode == "schedule" and day_payloads:
+                self._schedule_jobs[room.room_id] += 1
         self.republish()
 
         if mode == "schedule" and day_payloads:

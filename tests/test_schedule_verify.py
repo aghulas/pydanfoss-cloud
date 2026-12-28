@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 
 import pytest
@@ -237,6 +238,40 @@ def test_a_fault_in_the_watch_never_stops_the_relays(monkeypatch: pytest.MonkeyP
     _after(coord, clock, 1)
     _after(coord, clock, 1)
     assert ticks == ["relays", "relays"]
+
+
+def test_no_read_while_a_room_is_being_written() -> None:
+    """The store has the new schedule before the second head: comparing then would be wrong."""
+    tx, coord, _store, clock = _verify_setup()
+    _write(coord)
+    _after(coord, clock, SETTLE_S)
+    release, reached = threading.Event(), threading.Event()
+    confirm = coord._wait_confirm
+
+    def _slow(*args: Any, **kwargs: Any) -> tuple[str, str | None]:
+        reached.set()
+        assert release.wait(5)
+        return "applied", None
+
+    coord._wait_confirm = _slow  # type: ignore[method-assign]
+    # head_b is still to be written; make it the one whose old schedule is being read.
+    head_b = normalize_address("0xB")
+    coord._schedule_watch.schedule_written(head_b, now=clock.mono - SETTLE_S, since="x")
+    tx.inject(
+        "danfoss-rooms/bridge/request/room/set-schedule",
+        {"room_id": "r1", "days": {"mon": [{"start": "06:00", "end": "22:00"}]}},
+    )
+    assert reached.wait(5)
+    asked = len(_asked(tx))
+    _after(coord, clock, 1)
+    _after(coord, clock, SETTLE_S)
+    assert len(_asked(tx)) == asked
+    assert {h["status"] for h in _heads(tx).values()} == {"pending"}
+    release.set()
+    _join(coord)
+    coord._wait_confirm = confirm  # type: ignore[method-assign]
+    _after(coord, clock, SETTLE_S)
+    assert len(_asked(tx)) == asked + 1  # read again once the job is over
 
 
 def test_an_odd_device_entry_does_not_lose_the_others() -> None:

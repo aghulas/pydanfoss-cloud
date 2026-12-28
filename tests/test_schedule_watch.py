@@ -9,6 +9,7 @@ from test_room_coordinator_stages import FakeTransport, _desc, _setup_two_head_r
 
 from pydanfoss_cloud.room_coordinator import (
     DEFAULT_BASE_TOPIC,
+    SCHEDULE_WATCH_RESTORE_S,
     build_arg_parser,
     load_coordinator_config,
 )
@@ -250,3 +251,60 @@ def test_head_that_left_is_forgotten() -> None:
     tx.inject("zigbee2mqtt/bridge/devices", [_desc("head_b", "0xB")])
     _after(coord, clock, SETTLE_S)
     assert _gets(tx) == [] and _heads(tx) == {}
+
+
+def test_a_lost_head_needs_seven_answers_to_be_cleared() -> None:
+    tx, coord, _store, clock = _setup()
+    tx.inject("zigbee2mqtt/head_a", CLOCK)
+    _after(coord, clock, SETTLE_S)
+    _answer(tx, coord, clock, [])
+    _after(coord, clock, RECHECK_S)
+    for _ in range(MAX_ATTEMPTS):  # one day answers, six stay silent
+        topic, day = _asked(tx)[-1]
+        tx.inject(topic.removesuffix("/get"), _week(day, FULL))
+        _after(coord, clock, 1)
+        _after(coord, clock, ANSWER_TIMEOUT_S)
+        assert _heads(tx)["head_a"]["status"] == "lost"
+        _after(coord, clock, RETRY_S)
+    _after(coord, clock, RECHECK_S)
+    _answer(tx, coord, clock, FULL)
+    assert _heads(tx) == {}
+
+
+def test_restored_heads_no_longer_on_the_network_are_dropped() -> None:
+    lost = {"status": "lost", "reason": "clock_lost", "since": "x", "empty_days": ["monday"]}
+    view = {"heads": {normalize_address("0xA"): lost, normalize_address("0xDEAD"): lost}}
+    # The view after the device list, then before it.
+    tx, coord, _store, clock = _setup()
+    tx.inject(TOPIC, view)
+    _after(coord, clock, 1)
+    assert list(json.loads(tx.last(TOPIC) or "")["heads"]) == [normalize_address("0xA")]
+
+    tx, coord, _store, clock = _setup()
+    devices = dict(coord._fleet)
+    coord._fleet.clear()
+    tx.inject(TOPIC, view)
+    assert devices and len(coord._schedule_watch.view()) == 2
+    tx.inject("zigbee2mqtt/bridge/devices", [])  # an empty list proves nothing
+    assert len(coord._schedule_watch.view()) == 2
+    tx.inject("zigbee2mqtt/bridge/devices", [_desc("head_a", "0xA"), _desc("head_b", "0xB")])
+    assert list(coord._schedule_watch.view()) == [normalize_address("0xA")]
+
+
+def test_a_late_broker_does_not_erase_the_saved_view() -> None:
+    tx, coord, _store, clock = _setup()
+    tx.connected = False
+    _after(coord, clock, 10 * SCHEDULE_WATCH_RESTORE_S)
+    tx.connected = True
+    _after(coord, clock, 1)
+    assert tx.last(TOPIC) is None  # connected: the retained view still has time to come
+    lost = {"status": "lost", "reason": "clock_lost", "since": "x", "empty_days": ["monday"]}
+    tx.inject(TOPIC, {"heads": {normalize_address("0xA"): lost}})
+    _after(coord, clock, 1)
+    assert _heads(tx)["head_a"]["status"] == "lost"
+
+    tx, coord, _store, clock = _setup()  # nothing saved: published once the delay is over
+    _after(coord, clock, 1)
+    assert tx.last(TOPIC) is None
+    _after(coord, clock, SCHEDULE_WATCH_RESTORE_S)
+    assert _heads(tx) == {}

@@ -47,11 +47,9 @@ last message on the broker.
 
 - The signals can be missed while the coordinator is stopped or disconnected.
 - A head whose signals are all missed is never read: this is not a periodic audit.
-- Found by review, to be corrected before the options are turned on for every room: a `lost` head can
-  leave the list after one non-empty day and six silent ones; during a write to a whole room, a head
-  being read can show `different` until its next read; a head that left the network while the
-  coordinator was stopped stays listed; if the broker comes back more than 30 seconds after the
-  start, the saved view can be replaced by an empty one.
+- A head never known as `lost` leaves the list as soon as one day has transitions, even if the other
+  days get no answer. A `lost` or `different` head leaves that state only after seven good answers.
+- A room is not read while a schedule is being written to it.
 - The content of the days is compared with the stored schedule only with
   `--verify-schedule-writes` (below).
 
