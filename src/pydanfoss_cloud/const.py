@@ -7,6 +7,8 @@ re-exports them from its own const.py.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 # DP codes (official names: see dp_schema_officiel.md). Known pitfalls:
 #   DP 16  = temp_set (EFFECTIVE setpoint, tenths of °C) - read/written as the setpoint
 #   DP 171 = OccupiedSetpoint (scale TO CONFIRM on real hardware)
@@ -78,3 +80,20 @@ SETPOINT_STEP = 0.5
 # Models / products on which writing is wired (to extend install by install).
 WRITE_VERIFIED_MODELS = ("radiator thermostat", "icon2 rt")
 WRITE_VERIFIED_PRODUCTS = ("03wvrwpv",)  # Danfoss Ally thermostatic head
+
+
+class WhiteLabelHead(NamedTuple):
+    """A Danfoss Ally head sold under another brand, as Zigbee2MQTT describes it."""
+
+    vendor: str
+    max_setpoint: float  # °C, upper setpoint of Zigbee2MQTT's definition
+    zigbee_models: tuple[str, ...]  # model ids the head itself reports
+
+
+# White-label Ally heads, by Zigbee2MQTT definition model. Zigbee2MQTT drives them with the code of
+# the Danfoss head, but we own none: they are decoded, and never written
+# (``DanfossDevice.read_only``) until a write is read back on real hardware.
+WHITE_LABEL_HEADS: dict[str, WhiteLabelHead] = {
+    "701721": WhiteLabelHead("Popp", 35.0, ("eT093WRO", "eT093WRG")),
+    "UK7004240": WhiteLabelHead("Hive", 32.0, ("TRV001", "TRV003")),
+}

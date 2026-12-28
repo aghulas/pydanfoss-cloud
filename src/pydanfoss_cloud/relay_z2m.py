@@ -295,7 +295,7 @@ class Z2mRelayShadow(RelayShadow):
                 )
             else:
                 dev = decode_z2m_descriptor(entry)
-                if dev is None or not dev.is_head:
+                if dev is None or not dev.is_head or dev.read_only:
                     continue
             key = normalize_address(dev.id)
             old = self._devices.get(key)

@@ -62,6 +62,11 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `z2m_contract` / `decode`: Ally heads sold as Popp (`701721`) and Hive
+  (`UK7004240`), by Zigbee2MQTT definition model, are decoded as heads, with
+  `DanfossDevice.vendor`, `.white_label` (its `max_setpoint`: 35 / 32 °C) and `.read_only`. No
+  write is verified on them, so `room_coordinator`, `relay_z2m` and `relay_shadow` leave them out,
+  as before.
 - **0.17.2** — `head_schedule`: in the last 7 days of a holiday, only what falls between the head's
   read and the holiday's end is judged. The gateway already holds the normal week for the days after
   it, and a head that kept the holiday was reported as `holiday_not_applied` (or `differs` when the

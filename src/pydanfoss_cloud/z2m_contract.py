@@ -17,7 +17,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from .const import SETPOINT_MAX, SETPOINT_MIN
+from .const import SETPOINT_MAX, SETPOINT_MIN, WHITE_LABEL_HEADS
 from .decode import DanfossDevice
 
 # Known Danfoss models across Zigbee2MQTT and Tuya path 1a.
@@ -229,8 +229,28 @@ def encode_z2m_state(
 # --- Companion side: Zigbee2MQTT / danfoss2mqtt JSON -> DanfossDevice --------------------------
 
 
+def _descriptor_model(entry: dict[str, Any]) -> tuple[str, str]:
+    """``(vendor, model)`` of a descriptor, the vendor in lower case.
+
+    Before Zigbee2MQTT has a definition for it (interview not finished), a white-label head only
+    shows its Zigbee names: a Hive head says it is made by Danfoss, model ``TRV001``. It must not
+    pass for a Danfoss head meanwhile, so that pair gives the white-label model.
+    """
+    defn = entry.get("definition") or {}
+    vendor = str(defn.get("vendor") or entry.get("manufacturer") or "").strip().lower()
+    model = str(defn.get("model") or entry.get("model_id") or "").strip()
+    if "danfoss" in vendor:
+        for known, brand in WHITE_LABEL_HEADS.items():
+            if model in brand.zigbee_models:
+                return vendor, known
+    return vendor, model
+
+
 def classify_z2m_descriptor(entry: dict[str, Any]) -> str | None:
-    """Return ``"head"``, ``"sensor"``, or ``"relay"`` if ``entry`` is Danfoss, else ``None``."""
+    """Return ``"head"``, ``"sensor"``, or ``"relay"`` if ``entry`` is Danfoss, else ``None``.
+
+    An Ally head sold under another brand (``WHITE_LABEL_HEADS``) is a ``"head"`` too.
+    """
     danfoss_meta = entry.get("danfoss")
     if isinstance(danfoss_meta, dict) and danfoss_meta.get("category") in (
         "head",
@@ -240,10 +260,9 @@ def classify_z2m_descriptor(entry: dict[str, Any]) -> str | None:
         return str(danfoss_meta["category"])
 
     defn = entry.get("definition") or {}
-    vendor = str(defn.get("vendor") or entry.get("manufacturer") or "").strip().lower()
-    model = str(defn.get("model") or entry.get("model_id") or "").strip()
+    vendor, model = _descriptor_model(entry)
 
-    if model in HEAD_MODELS:
+    if model in HEAD_MODELS or model in WHITE_LABEL_HEADS:
         return "head"
     if model in SENSOR_MODELS:
         return "sensor"
@@ -274,11 +293,7 @@ def decode_z2m_descriptor(entry: dict[str, Any]) -> DanfossDevice | None:
     ieee = str(entry.get("ieee_address") or "").strip()
     friendly = str(entry.get("friendly_name") or ieee).strip()
     dev_id = str(danfoss_meta.get("dev_id") or ieee or friendly)
-    defn = entry.get("definition") or {}
-    product_id = (
-        str(danfoss_meta.get("product_id") or defn.get("model") or entry.get("model_id") or "")
-        or None
-    )
+    product_id = str(danfoss_meta.get("product_id") or _descriptor_model(entry)[1]) or None
 
     return DanfossDevice(
         id=dev_id,

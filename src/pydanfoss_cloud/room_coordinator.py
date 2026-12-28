@@ -755,7 +755,8 @@ class RoomCoordinator:
                 if not isinstance(entry, dict):
                     continue
                 dev = decode_z2m_descriptor(entry)
-                if dev is None or not (dev.is_head or dev.is_sensor):
+                # A read-only head (white label) stays out of the fleet: no room can write to it.
+                if dev is None or dev.read_only or not (dev.is_head or dev.is_sensor):
                     continue
                 friendly = str(entry.get("friendly_name") or dev.name)
                 addr = normalize_address(dev.id)

@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from .const import WHITE_LABEL_HEADS, WhiteLabelHead
+
 # --- Fault table (DP 45 `fault` / DP 184 `sw_error_code`): Danfoss "SW error code" bit field
 # (Zigbee attribute 0x4000, diagnostic cluster 0x0B05). Identical to ZHA and Zigbee2MQTT.
 # The sibling MCP connector (danfoss-ally-mcp) imports this table and now surfaces these English
@@ -235,6 +237,25 @@ class DanfossDevice:
     def is_sensor(self) -> bool:
         """A Danfoss Ally room sensor (category ``wsdcg``): temperature + humidity, read only."""
         return self.category == "sensor"
+
+    @property
+    def white_label(self) -> WhiteLabelHead | None:
+        """The brand entry of an Ally head sold under another name (Popp, Hive), else None."""
+        return WHITE_LABEL_HEADS.get(self.product_id or "") if self.is_head else None
+
+    @property
+    def vendor(self) -> str:
+        """The brand on the device: ``Danfoss``, or the white-label one."""
+        brand = self.white_label
+        return brand.vendor if brand is not None else "Danfoss"
+
+    @property
+    def read_only(self) -> bool:
+        """True for a head no write was ever verified on: nothing may be sent to it.
+
+        Not the opposite of ``writes.write_allowed``, which only knows the Danfoss cloud products.
+        """
+        return self.white_label is not None
 
     @property
     def inconsistent(self) -> bool:
