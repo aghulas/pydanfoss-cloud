@@ -391,7 +391,7 @@ class RelayShadow:
             if not isinstance(entry, dict):
                 continue
             dev = decode_z2m_descriptor(entry)
-            if dev is None or not (dev.is_head or dev.is_relay):
+            if dev is None or dev.read_only or not (dev.is_head or dev.is_relay):
                 continue
             key = normalize_address(dev.id)
             raw_meta = entry.get("danfoss")
