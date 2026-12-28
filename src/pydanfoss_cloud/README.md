@@ -62,6 +62,11 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.18.1** — `room_coordinator`: `load_room_mean` follows Danfoss's rules for unusable estimates.
+  Those below -500 (only -8000 was) and those of a head silent for more than 90 minutes are left out,
+  and an offline head no longer stops the balancing of its whole room. At least two usable estimates
+  are still needed, and a head with load balancing off still keeps its room unbalanced. Only with
+  `--feed-load-mean`, off by default.
 - **0.18.0** — `z2m_contract` / `decode`: Ally heads sold as Popp (`701721`) and Hive
   (`UK7004240`), by Zigbee2MQTT definition model, are decoded as heads, with
   `DanfossDevice.vendor`, `.white_label` (its `max_setpoint`: 35 / 32 °C) and `.read_only`. No
