@@ -96,6 +96,12 @@ from .room_view import (
     member_drift_keys,
 )
 from .schedule import DAYS, Schedule
+from .schedule_watch import (
+    ANNOUNCE_EVENTS,
+    REASON_ANNOUNCE,
+    REASON_ONLINE,
+    ScheduleWatch,
+)
 from .write_job import (
     HEAD_APPLIED,
     HEAD_MISMATCH,
@@ -160,6 +166,8 @@ _VALID_MODES = frozenset({"schedule", "manual", "pause"})
 # Idempotent requests: a ``transaction`` already handled is answered again from this bounded
 # window (QoS 1 redelivery after a reconnect) instead of being applied a second time.
 TRANSACTION_CACHE_MAX = 256
+# Wait for the previous run's retained ``bridge/schedule_watch`` before publishing over it.
+SCHEDULE_WATCH_RESTORE_S = 30.0
 TRANSACTION_CACHE_TTL_S = 600.0
 _DUPLICATE = object()
 
@@ -294,6 +302,7 @@ class RoomCoordinator:
         enable_holidays: bool = False,
         propagate_window_open: bool = False,
         window_open_max_duration_s: float = WINDOW_OPEN_MAX_DURATION_S,
+        detect_schedule_loss: bool = False,
         telemetry_min_interval_s: float = TELEMETRY_MIN_INTERVAL_S,
         sensor_silence_timeout_s: float = SENSOR_SILENCE_TIMEOUT_S,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
@@ -338,6 +347,10 @@ class RoomCoordinator:
         self._feed_load_mean = feed_load_mean
         self._enable_holidays = enable_holidays
         self._propagate_window_open = propagate_window_open
+        # Schedule loss detection: reads heads (``/get``), never writes one. Off by default.
+        self._schedule_watch = ScheduleWatch() if detect_schedule_loss else None
+        self._schedule_watch_restored = False
+        self._schedule_watch_publish_from = 0.0
 
         self._tick_interval_s = tick_interval_s
         self._max_writes_per_tick = max(0, int(max_writes_per_tick))
@@ -472,6 +485,10 @@ class RoomCoordinator:
             self._tx.subscribe(f"{self._shadow_source}/#", self._on_shadow_message)
         # ``#`` (not ``+``): room actions are two segments, e.g. ``bridge/request/room/create``.
         self._tx.subscribe(f"{self._base}/bridge/request/#", self._on_request)
+        if self._schedule_watch is not None:
+            self._schedule_watch_restored = False
+            self._schedule_watch_publish_from = self._now() + SCHEDULE_WATCH_RESTORE_S
+            self._tx.subscribe(f"{self._base}/bridge/schedule_watch", self._on_schedule_watch)
         if self._enable_holidays:
             wall = self._wall_now()
             with self._lock:
@@ -600,6 +617,7 @@ class RoomCoordinator:
             # demand heartbeat). This is where state/availability changes are flushed.
             self.republish()
 
+        self._tick_schedule_watch(mono)
         self._tick_relay_shadow(mono, wall)
         self._tick_relays_z2m(mono, wall)
         self._last_tick_mono = mono
@@ -609,6 +627,92 @@ class RoomCoordinator:
             "reconcile_writes": len(reconcile_writes),
             "window_writes": len(window_writes),
         }
+
+    # --- schedule loss detection (reads heads, never writes) ------------------------------------
+
+    def _on_schedule_watch(self, _topic: str, raw: str | bytes) -> None:
+        """Take back the previous run's retained view, once (later ones are our own echoes)."""
+        with self._lock:
+            if self._schedule_watch is None or self._schedule_watch_restored:
+                return
+            self._schedule_watch_restored = True
+            try:
+                payload = json.loads(_as_text(raw))
+            except (ValueError, UnicodeDecodeError):
+                return
+            if isinstance(payload, dict):
+                self._schedule_watch.restore(payload.get("heads"), now=self._now())
+
+    def _signal_schedule_watch(self, addr: str, reason: str) -> None:
+        """Caller holds the lock."""
+        dev = self._fleet.get(addr)
+        if self._schedule_watch is not None and dev is not None and dev.is_head:
+            self._schedule_watch.signal(
+                addr, reason, now=self._now(), since=self._wall_now().isoformat(timespec="seconds")
+            )
+
+    def _ingest_bridge_event(self, raw: str | bytes) -> None:
+        try:
+            event = json.loads(_as_text(raw))
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(event, dict) or event.get("type") not in ANNOUNCE_EVENTS:
+            return
+        data = event.get("data")
+        ieee = data.get("ieee_address") if isinstance(data, dict) else None
+        if isinstance(ieee, str) and ieee:
+            with self._lock:
+                self._signal_schedule_watch(normalize_address(ieee), REASON_ANNOUNCE)
+
+    def _tick_schedule_watch(self, mono: float) -> None:
+        """Read at most one suspect head and publish ``bridge/schedule_watch`` on a change."""
+        if self._schedule_watch is None or self._transport_connected() is False:
+            return
+        with self._lock:
+            owners: dict[str, CoordinatorRoom] = {}
+            readable: set[str] = set()
+            for room in self._store.rooms():
+                sched = room.schedule
+                follows = (
+                    room.room_id in self._armed_rooms
+                    and isinstance(sched, Mapping)
+                    and bool(sched.get("days"))
+                    and str(room.desired.get("mode") or "schedule").strip().lower() == "schedule"
+                )
+                for member in room.members:
+                    addr = normalize_address(member)
+                    owners[addr] = room
+                    dev = self._fleet.get(addr)
+                    if follows and dev is not None and dev.online:
+                        readable.add(addr)
+            to_read, newly_lost = self._schedule_watch.step(readable, now=mono)
+            heads = self._schedule_watch.view()
+            for addr, entry in heads.items():
+                owner = owners.get(addr)
+                entry["name"] = self._addr_to_friendly.get(addr)
+                entry["room_id"] = owner.room_id if owner is not None else None
+            read_name = self._addr_to_friendly.get(to_read[0]) if to_read is not None else None
+
+        for addr in newly_lost:
+            _LOGGER.warning(
+                "head %s has lost its weekly schedule (empty: %s)",
+                heads[addr]["name"],
+                ", ".join(heads[addr]["empty_days"]),
+            )
+        if to_read is not None and read_name is not None:
+            self._tx.publish(
+                f"{self._source}/{read_name}/get",
+                json.dumps({f"schedule_{to_read[1]}": ""}),
+                retain=False,
+            )
+        # Never overwrite the previous run's view before it had time to come back.
+        if self._schedule_watch_restored or mono >= self._schedule_watch_publish_from:
+            self._schedule_watch_restored = True
+            text = json.dumps({"heads": heads})
+            with self._pub_lock:
+                self._publish_retained_if_changed(
+                    f"{self._base}/bridge/schedule_watch", text, text, force=False, record=True
+                )
 
     # --- boiler relay shadow mode (read only) ---------------------------------------------------
 
@@ -730,6 +834,9 @@ class RoomCoordinator:
         if suffix == "bridge/devices":
             self._ingest_devices(raw)
             return
+        if suffix == "bridge/event" and self._schedule_watch is not None:
+            self._ingest_bridge_event(raw)
+            return
         if suffix.startswith("bridge/"):
             return
         if suffix.endswith("/availability"):
@@ -774,6 +881,8 @@ class RoomCoordinator:
             for addr in [a for a in self._fleet if a not in seen]:
                 self._fleet.pop(addr, None)
                 self._reported_schedules.pop(addr, None)
+                if self._schedule_watch is not None:
+                    self._schedule_watch.forget(addr)
                 stale_friendly = self._addr_to_friendly.pop(addr, None)
                 if stale_friendly is not None:
                     self._friendly_to_addr.pop(stale_friendly, None)
@@ -806,6 +915,11 @@ class RoomCoordinator:
                 prop = f"schedule_{long_day}"
                 if prop in payload and payload[prop] is not None:
                     self._reported_schedules.setdefault(key, {})[short_day] = payload[prop]
+
+            if self._schedule_watch is not None and dev.is_head:
+                self._schedule_watch.observe(
+                    key, payload, now=now, since=self._wall_now().isoformat(timespec="seconds")
+                )
 
             if dev.is_sensor:
                 self._telemetry.note_sensor_seen(key, now)
@@ -865,6 +979,8 @@ class RoomCoordinator:
             dev = self._fleet.get(addr) if addr else None
             if dev is None:
                 return
+            if online and dev.online is False:
+                self._signal_schedule_watch(normalize_address(dev.id), REASON_ONLINE)
             dev.online = online
             if dev.is_sensor and online:
                 self._telemetry.note_sensor_seen(addr or normalize_address(dev.id), now)
@@ -942,6 +1058,8 @@ class RoomCoordinator:
             for driver in self._drivers.values():
                 driver.request_resend()
             self._relays_last_publish = None
+        with self._pub_lock:
+            self._published.pop(f"{self._base}/bridge/schedule_watch", None)
         self.republish(force=True)
 
     def _publish_retained_if_changed(
@@ -1050,6 +1168,9 @@ class RoomCoordinator:
             )
             return
         self._tx.publish(f"{self._source}/{friendly}/set", json.dumps(dict(payload)), retain=False)
+        if self._schedule_watch is not None and "weekly_schedule" in payload:
+            with self._lock:
+                self._schedule_watch.schedule_written(addr, now=self._now())
 
     # --- request dispatch -----------------------------------------------------------------------
 
@@ -2478,6 +2599,8 @@ class CoordinatorConfig:
     enable_holidays: bool = False
     propagate_window_open: bool = False
     window_open_max_duration_s: float = WINDOW_OPEN_MAX_DURATION_S
+    # Reads (``/get``) heads that may have restarted; never writes. Off by default.
+    detect_schedule_loss: bool = False
     tick_interval_s: float = DEFAULT_TICK_INTERVAL_S
     max_writes_per_tick: int = 0
     # Boiler relay shadow mode: read only (no write path), so ON by default.
@@ -2645,6 +2768,14 @@ def load_coordinator_config(
                 WINDOW_OPEN_MAX_DURATION_S,
             )
         ),
+        detect_schedule_loss=_parse_bool(
+            _pick(
+                "detect_schedule_loss",
+                "detect_schedule_loss",
+                "DANFOSS_DETECT_SCHEDULE_LOSS",
+                False,
+            )
+        ),
         tick_interval_s=float(
             _pick(
                 "tick_interval_s",
@@ -2810,6 +2941,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--propagate-window-open", dest="propagate_window_open", action="store_true", default=None
     )
     parser.add_argument(
+        "--detect-schedule-loss", dest="detect_schedule_loss", action="store_true", default=None
+    )
+    parser.add_argument(
         "--window-open-max-duration-s",
         dest="window_open_max_duration_s",
         type=float,
@@ -2878,6 +3012,7 @@ def run_coordinator(
         enable_holidays=config.enable_holidays,
         propagate_window_open=config.propagate_window_open,
         window_open_max_duration_s=config.window_open_max_duration_s,
+        detect_schedule_loss=config.detect_schedule_loss,
         tick_interval_s=config.tick_interval_s,
         max_writes_per_tick=config.max_writes_per_tick,
         relay_shadow=config.relay_shadow,
