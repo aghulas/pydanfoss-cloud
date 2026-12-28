@@ -202,6 +202,11 @@ class ScheduleWatch:
         if self._read is not None and self._read.addr == addr:
             self._read = None
 
+    def keep_only(self, known: Collection[str]) -> None:
+        """Forget the heads restored from a previous run that are no longer on the network."""
+        for addr in [a for a in self._watch if a not in known]:
+            self.forget(addr)
+
     # --- decision ------------------------------------------------------------------------------
 
     def step(
@@ -275,7 +280,9 @@ class ScheduleWatch:
             entry.attempts, entry.due = 0, math.inf  # until the next write or signal
             self._present_at[read.addr] = now
             return False
-        if answered and not compare:
+        complete = len(answered) == len(_WEEKDAYS)
+        # A proven fault is cleared by the seven days only, never by some of them.
+        if not compare and (complete or (answered and entry.status not in _FAULTS)):
             del self._watch[read.addr]
             self._present_at[read.addr] = now
             return False
