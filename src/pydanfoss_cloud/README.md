@@ -62,6 +62,13 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.19.0** — `room_coordinator`: three options, all **off by default**; without them nothing changes.
+  `--detect-schedule-loss` reads a head that may have restarted and tells when its weekly schedule is
+  gone. `--verify-schedule-writes` reads the seven days back after a schedule write. Both only read
+  the heads and repair nothing; the result is on `bridge/schedule_watch`. `--schedule-day-writes`
+  writes `schedule_<day>` instead of `weekly_schedule` where the head exposes it. The read was proven
+  on one real head; a real loss, the check after a real write and the day-by-day write were not tried.
+  See `docs/schedule-watch.md`.
 - **0.18.1** — `room_coordinator`: `load_room_mean` follows Danfoss's rules for unusable estimates.
   Those below -500 (only -8000 was) and those of a head silent for more than 90 minutes are left out,
   and an offline head no longer stops the balancing of its whole room. At least two usable estimates
