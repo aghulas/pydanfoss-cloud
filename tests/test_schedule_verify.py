@@ -223,3 +223,25 @@ def test_a_written_day_echoed_by_zigbee2mqtt_is_not_a_report() -> None:
     assert raw is not None
     [reported] = [v for k, v in json.loads(raw)["reported_schedules"].items() if k == "0xA"]
     assert "mon" not in reported and reported["tue"] == "00:00/17 06:00/21"
+
+
+def test_a_fault_in_the_watch_never_stops_the_relays(monkeypatch: pytest.MonkeyPatch) -> None:
+    _tx, coord, _store, clock = _verify_setup()
+    ticks: list[str] = []
+
+    def _fault(_mono: float) -> None:
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(coord, "_tick_schedule_watch", _fault)
+    monkeypatch.setattr(coord, "_tick_relays_z2m", lambda *_: ticks.append("relays"))
+    _after(coord, clock, 1)
+    _after(coord, clock, 1)
+    assert ticks == ["relays", "relays"]
+
+
+def test_an_odd_device_entry_does_not_lose_the_others() -> None:
+    tx, coord, _store, _clock = _verify_setup(verify_schedule_writes=False)
+    odd = _desc("head_a", "0xA")
+    odd["definition"]["exposes"] = [{"property": ["x"], "access": 7}]
+    tx.inject("zigbee2mqtt/bridge/devices", [odd, _desc("head_b", "0xB")])
+    assert len(coord._fleet) == 2

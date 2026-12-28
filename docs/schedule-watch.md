@@ -47,6 +47,11 @@ last message on the broker.
 
 - The signals can be missed while the coordinator is stopped or disconnected.
 - A head whose signals are all missed is never read: this is not a periodic audit.
+- Found by review, to be corrected before the options are turned on for every room: a `lost` head can
+  leave the list after one non-empty day and six silent ones; during a write to a whole room, a head
+  being read can show `different` until its next read; a head that left the network while the
+  coordinator was stopped stays listed; if the broker comes back more than 30 seconds after the
+  start, the saved view can be replaced by an empty one.
 - The content of the days is compared with the stored schedule only with
   `--verify-schedule-writes` (below).
 
@@ -88,6 +93,14 @@ converter, such a write is kept for a sleeping head, while a failed `weekly_sche
 
 Zigbee2MQTT shows the text it sent before the head has it. With this option, `reported_schedules` in
 `room/get-schedule` therefore comes only from `weekly_schedule`, which is filled by real answers.
+
+Two things to know before using it:
+
+- The answer to the schedule request is a weaker proof than with `weekly_schedule`: on a head already
+  in `schedule` mode, the echo of the first day is enough for `applied`. Only `verified` tells that
+  the head holds the seven days, so turn `--verify-schedule-writes` on as well.
+- Wait for `verified` before changing the same room again: a day kept for a sleeping head could
+  reach it after a newer one (read in Zigbee2MQTT's library, not observed).
 
 Trial: one head, in a room in `schedule` mode, with both options on. Change the comfort temperature
 by 0.5 °C, expect `verified`, then put it back and expect `verified` again.
