@@ -809,6 +809,8 @@ class RoomCoordinator:
 
             if dev.is_sensor:
                 self._telemetry.note_sensor_seen(key, now)
+            elif payload.get("load_estimate") is not None:
+                self._telemetry.note_load_seen(key, now)
 
             self._state_seq[key] = self._state_seq.get(key, 0) + 1
             self._state_cv.notify_all()

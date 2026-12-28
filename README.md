@@ -110,7 +110,9 @@ Every write stage is **closed by default**:
   - `--reconcile-drift` (`DANFOSS_RECONCILE_DRIFT`): Stage 5 hourly drift reconciliation (capped at
     3 consecutive attempts, then flagged `reconcile_blocked`).
   - `--feed-load-mean` (`DANFOSS_FEED_LOAD_MEAN`): Stage 6 multi-head `load_room_mean` (coalesced
-    with the sensor feed into one `/set` per head, `-8000` on clean stop).
+    with the sensor feed into one `/set` per head, `-8000` on clean stop). As Danfoss's feature
+    catalogue asks, the mean leaves out offline heads, estimates below -500 and those older than
+    90 min; at least two usable estimates are needed.
   - `--enable-holidays` (`DANFOSS_ENABLE_HOLIDAYS`): Stage 7 holiday edge automation (reconciled
     at startup and on ticks; publishes `bridge/holidays`).
   - `--propagate-window-open` (`DANFOSS_PROPAGATE_WINDOW_OPEN`): Stage 7 cross-room

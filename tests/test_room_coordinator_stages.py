@@ -23,6 +23,8 @@ import time
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
+import pytest
+
 from pydanfoss_cloud.bridge_daemon import _topic_matches
 from pydanfoss_cloud.room_coordinator import (
     RoomCoordinator,
@@ -521,6 +523,95 @@ def test_stage6_load_balancing_coalesces_with_sensor_and_clears_on_stop() -> Non
         ("zigbee2mqtt/head_a/set", {"load_room_mean": -8000}),
         ("zigbee2mqtt/head_b/set", {"load_room_mean": -8000}),
     ]
+
+
+def _setup_three_head_room(
+    *loads: int | None,
+) -> tuple[FakeTransport, RoomCoordinator, FakeClock]:
+    """Three heads balancing their load; ``None`` = the head never sent a state message."""
+    store = RoomStore()
+    store.create("Hall", "zigbee2mqtt", members=["0xA", "0xB", "0xC"], room_id="r1")
+    tx = FakeTransport()
+    clock = FakeClock()
+    coord = RoomCoordinator(
+        tx,
+        store,
+        armed_rooms=("r1",),
+        tick_interval_s=0.0,
+        monotonic_fn=clock.monotonic,
+        wall_clock_fn=clock.wall_clock,
+        feed_load_mean=True,
+    )
+    coord.start()
+    heads = ("a", "b", "c")
+    tx.inject("zigbee2mqtt/bridge/devices", [_desc(f"head_{h}", f"0x{h.upper()}") for h in heads])
+    for h, load in zip(heads, loads, strict=True):
+        if load is not None:
+            _report_load(tx, h, load)
+    return tx, coord, clock
+
+
+def _report_load(tx: FakeTransport, head: str, load: int, enable: bool = True) -> None:
+    tx.inject(f"zigbee2mqtt/head_{head}", {"load_balancing_enable": enable, "load_estimate": load})
+
+
+def _means(tx: FakeTransport) -> dict[str, int]:
+    return {t.split("/")[1]: b["load_room_mean"] for t, b in tx.sets() if "load_room_mean" in b}
+
+
+@pytest.mark.parametrize(
+    ("third", "mean"),
+    [(1000, 1200), (-500, 700), (-501, 1300), (-600, 1300), (-8000, 1300)],
+)
+def test_stage6_mean_discards_estimates_below_minus_500(third: int, mean: int) -> None:
+    """Danfoss catalogue §2.2: below -500 is discarded, the mean uses the other heads."""
+    tx, coord, clock = _setup_three_head_room(1500, 1100, third)
+    coord.tick(now=clock.mono)
+    assert _means(tx) == {"head_a": mean, "head_b": mean, "head_c": mean}
+
+
+def test_stage6_offline_head_is_left_out_of_the_mean() -> None:
+    tx, coord, clock = _setup_three_head_room(1500, 1100, 750)
+    tx.inject("zigbee2mqtt/head_c/availability", {"state": "offline"})
+    coord.tick(now=clock.mono)
+    assert _means(tx) == {"head_a": 1300, "head_b": 1300}
+
+
+def test_stage6_estimates_older_than_90_min_are_discarded() -> None:
+    tx, coord, clock = _setup_three_head_room(1500, 1100, 750)
+    clock.mono += 5400.0
+    coord.tick(now=clock.mono)
+    assert _means(tx)["head_a"] == 1117  # exactly 90 min old: still counts
+
+    # Heads a and b report the same values again: unchanged, but recent. Head c stays silent.
+    clock.mono += 1.0
+    _report_load(tx, "a", 1500)
+    _report_load(tx, "b", 1100)
+    tx.published.clear()
+    clock.mono += 900.0
+    coord.tick(now=clock.mono)
+    assert _means(tx) == {"head_a": 1300, "head_b": 1300, "head_c": 1300}
+
+    # Everyone silent for more than 90 min: nothing is sent, the heads leave the mode themselves.
+    tx.published.clear()
+    clock.mono += 5401.0
+    coord.tick(now=clock.mono)
+    assert _means(tx) == {}
+
+
+def test_stage6_needs_two_usable_estimates_and_the_setting_on_every_head() -> None:
+    tx, coord, clock = _setup_three_head_room(1500, -8000, -600)
+    coord.tick(now=clock.mono)
+    assert _means(tx) == {}
+
+    # A head known to have load balancing off keeps the room unbalanced, even offline.
+    tx, coord, clock = _setup_three_head_room(1500, 1100, None)
+    coord.tick(now=clock.mono)
+    assert _means(tx) == {}  # head c is online and has not reported the setting
+    _report_load(tx, "c", 750, enable=False)
+    tx.inject("zigbee2mqtt/head_c/availability", {"state": "offline"})
+    coord.tick(now=clock.mono)
+    assert _means(tx) == {}
 
 
 # --- Stage 7: holidays & open window across a room ---------------------------------------------
