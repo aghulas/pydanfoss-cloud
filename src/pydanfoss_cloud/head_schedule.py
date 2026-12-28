@@ -245,15 +245,65 @@ def _num(v: Any) -> float | None:
         return None
 
 
-def _holiday_kept(week: dict[str, list[Segment]], head: dict[str, Any], temperature: float) -> bool:
-    """The head holds the holiday: an override at that temperature, or never above it all week."""
+def _peak(week: dict[str, list[Segment]]) -> float:
+    return max(c for segs in week.values() for _, c in segs)
+
+
+def _peak_until(week: dict[str, list[Segment]], start: datetime, end: datetime) -> float | None:
+    """The highest setpoint the week holds from ``start`` to ``end``. None if ``end`` is not after.
+
+    ``week`` is a rolling one: each weekday is its next date on or after ``start``. Both times are
+    local wall clock (naive), at most 7 days apart, so a clock change shifts nothing.
+    """
+    peak: float | None = None
+    day = start.date()
+    while day <= end.date():
+        lo = start.hour * 60 + start.minute if day == start.date() else 0
+        hi = end.hour * 60 + end.minute if day == end.date() else 1440
+        segs = week[DAYS[day.weekday()]]
+        stops = [s for s, _ in segs[1:]] + [1440]
+        for (seg_start, c), seg_stop in zip(segs, stops, strict=True):
+            if seg_start < hi and seg_stop > lo and lo < hi:
+                peak = c if peak is None else max(peak, c)
+        day += timedelta(days=1)
+    return peak
+
+
+def _holiday_kept(
+    week: dict[str, list[Segment]],
+    head: dict[str, Any],
+    temperature: float,
+    read_at: datetime | None,
+    end: datetime | None,
+) -> bool | None:
+    """The head holds the holiday: an override at that temperature, or never above it until its end.
+
+    The gateway pushes a rolling week: within 7 days of the holiday's end, the days after it
+    already hold the normal week (seen 2026-12-28). So only what falls between the read and the end
+    is judged. The whole week is, when the end is unknown or a week or more away. ``None``: the
+    week goes above the holiday and nothing says whether it does so before the end (head read after
+    it, or at an unknown time).
+    """
     if (
         head.get("setpoint_source") == SOURCE_EXTERNAL
         and (cur := _num(head.get("current_setpoint"))) is not None
         and abs(cur - temperature) <= TOLERANCE
     ):
         return True
-    return max(c for segs in week.values() for _, c in segs) <= temperature + TOLERANCE
+    limit = temperature + TOLERANCE
+    if _peak(week) <= limit:
+        return True
+    if end is None:
+        return False
+    if read_at is None:
+        return None
+    # Each instant converted on its own: the two may be on either side of a clock change.
+    start_local = read_at.astimezone().replace(tzinfo=None)
+    end_local = end.astimezone().replace(tzinfo=None)
+    if end_local - start_local >= timedelta(days=7):
+        return False
+    peak = _peak_until(week, start_local, end_local)
+    return None if peak is None else peak <= limit
 
 
 def _preheat(verdict: Verdict, head: dict[str, Any], cloud: dict[str, Any]) -> Verdict:
@@ -280,7 +330,10 @@ def compare_entry(
       - Home holiday active, label ``holiday``/``holiday_sat``: the head is held to the holiday, not
         to its week. It is ``holiday`` if it keeps it: an override 0x0030 = externally at the
         holiday setpoint, or a week never above it (the flat week the gateway pushes). Otherwise
-        it is ``holiday_not_applied``.
+        it is ``holiday_not_applied``. The head's week is a rolling one, so in the last 7 days
+        only what falls between ``read_at`` and ``home_holiday["end"]`` (local time) is judged:
+        the days after the end already hold the normal week. With the end unknown, the whole week
+        is judged. A head read after the end while the record still says active is ``unknown``.
       - Home holiday active, any other label: a head that keeps it is ``holiday``. Any other head
         is compared with its week as usual. The rooms a holiday covers are not known, so a room
         left out of it is not flagged.
@@ -327,9 +380,10 @@ def compare_entry(
     home_active = home_holiday.get("active") if home_holiday else None
     home_known = isinstance(home_active, bool)
     ended = home_known and not home_active
-    end = parse_time(home_holiday.get("end")) if home_holiday else None
+    holiday_until = parse_time(home_holiday.get("end")) if home_holiday else None
+    read_at = parse_time(entry.get("read_at"))
+    end = holiday_until
     if ended and end is not None and end <= (now or datetime.now(UTC)):
-        read_at = parse_time(entry.get("read_at"))
         if read_at is None or read_at < end + HOLIDAY_END_GRACE:
             return _preheat(Verdict(VERDICT_UNKNOWN, "read before the holiday ended"), head, cloud)
     else:
@@ -337,16 +391,19 @@ def compare_entry(
     if mode in HOLIDAY_MODES and not ended:
         if holiday_temp is None:
             return _preheat(Verdict(VERDICT_UNKNOWN, "holiday setpoint unknown"), head, cloud)
-        status = (
-            VERDICT_HOLIDAY
-            if _holiday_kept(week, head, holiday_temp)
-            else VERDICT_HOLIDAY_NOT_APPLIED
-        )
+        kept: bool | None = _holiday_kept(week, head, holiday_temp, read_at, holiday_until)
+        if kept is None:
+            reason = "head not read before the holiday's end"
+            return _preheat(Verdict(VERDICT_UNKNOWN, reason), head, cloud)
+        status = VERDICT_HOLIDAY if kept else VERDICT_HOLIDAY_NOT_APPLIED
         v = Verdict(status, f"holiday at {holiday_temp:g} °C")
         if status == VERDICT_HOLIDAY_NOT_APPLIED:
             v.head = {d: describe(week[d]) for d in DAYS}
         return _preheat(v, head, cloud)
-    if home_active is True and holiday_temp is not None and _holiday_kept(week, head, holiday_temp):
+    kept = False
+    if home_active is True and holiday_temp is not None:
+        kept = _holiday_kept(week, head, holiday_temp, read_at, holiday_until)
+    if kept:
         return _preheat(
             Verdict(VERDICT_HOLIDAY, f"home holiday at {holiday_temp:g} °C"), head, cloud
         )
@@ -369,13 +426,13 @@ def compare_entry(
             v.days.append(d)
             v.head[d] = describe(week[d])
             v.cloud[d] = describe(expected)
+    if v.days and kept is None:
+        # Some days may still be the holiday's, the others the normal week.
+        reason = "head not read before the holiday's end"
+        return _preheat(Verdict(VERDICT_UNKNOWN, reason), head, cloud)
     if v.days:
         v.status = VERDICT_DIFFERS
-        if (
-            ended
-            and holiday_temp is not None
-            and max(c for segs in week.values() for _, c in segs) <= holiday_temp + TOLERANCE
-        ):
+        if ended and holiday_temp is not None and _peak(week) <= holiday_temp + TOLERANCE:
             if end is None and home_holiday and home_holiday.get("record"):
                 return _preheat(Verdict(VERDICT_UNKNOWN, "holiday end unknown"), head, cloud)
             if end is not None:
