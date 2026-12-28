@@ -100,7 +100,9 @@ from .schedule_watch import (
     ANNOUNCE_EVENTS,
     REASON_ANNOUNCE,
     REASON_ONLINE,
+    DaySteps,
     ScheduleWatch,
+    day_steps,
 )
 from .write_job import (
     HEAD_APPLIED,
@@ -115,6 +117,9 @@ from .write_job import (
     SettingsValidationError,
     _job_status,
     build_z2m_schedule_payloads,
+    day_text,
+    day_write_payload,
+    exposes_day_writes,
     parse_iso_datetime,
     recompute_status,
     run_head_write_loop,
@@ -303,6 +308,8 @@ class RoomCoordinator:
         propagate_window_open: bool = False,
         window_open_max_duration_s: float = WINDOW_OPEN_MAX_DURATION_S,
         detect_schedule_loss: bool = False,
+        verify_schedule_writes: bool = False,
+        schedule_day_writes: bool = False,
         telemetry_min_interval_s: float = TELEMETRY_MIN_INTERVAL_S,
         sensor_silence_timeout_s: float = SENSOR_SILENCE_TIMEOUT_S,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
@@ -347,8 +354,18 @@ class RoomCoordinator:
         self._feed_load_mean = feed_load_mean
         self._enable_holidays = enable_holidays
         self._propagate_window_open = propagate_window_open
-        # Schedule loss detection: reads heads (``/get``), never writes one. Off by default.
-        self._schedule_watch = ScheduleWatch() if detect_schedule_loss else None
+        # Schedule loss detection and check after a write: both read heads (``/get``), never
+        # write one. Off by default.
+        self._verify_schedule_writes = verify_schedule_writes
+        self._schedule_watch = (
+            ScheduleWatch(detect_loss=detect_schedule_loss, verify_writes=verify_schedule_writes)
+            if detect_schedule_loss or verify_schedule_writes
+            else None
+        )
+        # Write ``schedule_<day>`` (kept by Zigbee2MQTT until the head wakes) instead of
+        # ``weekly_schedule`` (dropped on failure), on the heads that expose it. Off by default.
+        self._schedule_day_writes = schedule_day_writes
+        self._day_write_heads: set[str] = set()
         self._schedule_watch_restored = False
         self._schedule_watch_publish_from = 0.0
 
@@ -628,7 +645,7 @@ class RoomCoordinator:
             "window_writes": len(window_writes),
         }
 
-    # --- schedule loss detection (reads heads, never writes) ------------------------------------
+    # --- schedule watch: loss, check after a write (reads heads, never writes) ------------------
 
     def _on_schedule_watch(self, _topic: str, raw: str | bytes) -> None:
         """Take back the previous run's retained view, once (later ones are our own echoes)."""
@@ -671,6 +688,7 @@ class RoomCoordinator:
         with self._lock:
             owners: dict[str, CoordinatorRoom] = {}
             readable: set[str] = set()
+            expected: dict[str, Mapping[str, DaySteps]] = {}
             for room in self._store.rooms():
                 sched = room.schedule
                 follows = (
@@ -679,13 +697,16 @@ class RoomCoordinator:
                     and bool(sched.get("days"))
                     and str(room.desired.get("mode") or "schedule").strip().lower() == "schedule"
                 )
+                week = self._stored_week(room) if follows and self._verify_schedule_writes else None
                 for member in room.members:
                     addr = normalize_address(member)
                     owners[addr] = room
                     dev = self._fleet.get(addr)
                     if follows and dev is not None and dev.online:
                         readable.add(addr)
-            to_read, newly_lost = self._schedule_watch.step(readable, now=mono)
+                        if week is not None:
+                            expected[addr] = week
+            to_read, faulty = self._schedule_watch.step(readable, now=mono, expected=expected)
             heads = self._schedule_watch.view()
             for addr, entry in heads.items():
                 owner = owners.get(addr)
@@ -693,11 +714,14 @@ class RoomCoordinator:
                 entry["room_id"] = owner.room_id if owner is not None else None
             read_name = self._addr_to_friendly.get(to_read[0]) if to_read is not None else None
 
-        for addr in newly_lost:
+        for addr in faulty:
+            entry = heads[addr]
             _LOGGER.warning(
-                "head %s has lost its weekly schedule (empty: %s)",
-                heads[addr]["name"],
-                ", ".join(heads[addr]["empty_days"]),
+                "head %s: weekly schedule %s (empty: %s; different: %s)",
+                entry["name"],
+                entry["status"],
+                ", ".join(entry["empty_days"]) or "none",
+                ", ".join(entry["different_days"]) or "none",
             )
         if to_read is not None and read_name is not None:
             self._tx.publish(
@@ -713,6 +737,23 @@ class RoomCoordinator:
                 self._publish_retained_if_changed(
                     f"{self._base}/bridge/schedule_watch", text, text, force=False, record=True
                 )
+
+    def _stored_week(self, room: CoordinatorRoom) -> dict[str, DaySteps] | None:
+        """The week every head of ``room`` should hold, built as it is for a write."""
+        try:
+            comfort, setback = self._resolve_comfort_setback(room, (), None, None)
+            _, payloads = build_z2m_schedule_payloads(
+                (room.schedule or {}).get("days") or {}, comfort, setback
+            )
+        except (SetpointValidationError, ScheduleWriteValidationError):
+            return None
+        week: dict[str, DaySteps] = {}
+        for payload in payloads:
+            day = payload["weekly_schedule"]
+            steps = day_steps(day["transitions"])
+            if steps is not None:
+                week[day["dayofweek"][0]] = steps
+        return week
 
     # --- boiler relay shadow mode (read only) ---------------------------------------------------
 
@@ -877,10 +918,15 @@ class RoomCoordinator:
                     self._fleet[addr] = dev
                 self._friendly_to_addr[friendly] = addr
                 self._addr_to_friendly[addr] = friendly
+                if exposes_day_writes(entry):
+                    self._day_write_heads.add(addr)
+                else:
+                    self._day_write_heads.discard(addr)
 
             for addr in [a for a in self._fleet if a not in seen]:
                 self._fleet.pop(addr, None)
                 self._reported_schedules.pop(addr, None)
+                self._day_write_heads.discard(addr)
                 if self._schedule_watch is not None:
                     self._schedule_watch.forget(addr)
                 stale_friendly = self._addr_to_friendly.pop(addr, None)
@@ -913,7 +959,16 @@ class RoomCoordinator:
             # Capture optional Z2M ``schedule_<day>`` read-back properties if exposed (§5.3).
             for short_day, long_day in Z2M_SCHEDULE_DAY_NAMES.items():
                 prop = f"schedule_{long_day}"
-                if prop in payload and payload[prop] is not None:
+                if self._schedule_day_writes:
+                    # Zigbee2MQTT shows a written ``schedule_<day>`` before the head has it: only
+                    # ``weekly_schedule``, which comes from an answer, counts as reported.
+                    week = payload.get("weekly_schedule")
+                    if isinstance(week, dict) and long_day in (week.get("days") or ()):
+                        steps = day_steps(week.get("transitions"))
+                        if steps is not None:
+                            reported = self._reported_schedules.setdefault(key, {})
+                            reported[short_day] = day_text(steps)
+                elif prop in payload and payload[prop] is not None:
                     self._reported_schedules.setdefault(key, {})[short_day] = payload[prop]
 
             if self._schedule_watch is not None and dev.is_head:
@@ -1167,10 +1222,15 @@ class RoomCoordinator:
                 "room coordinator: /set to %s dropped, its room %s is not armed", friendly, owner
             )
             return
-        self._tx.publish(f"{self._source}/{friendly}/set", json.dumps(dict(payload)), retain=False)
+        out = dict(payload)
+        if self._schedule_day_writes and addr in self._day_write_heads:
+            out = day_write_payload(out)
+        self._tx.publish(f"{self._source}/{friendly}/set", json.dumps(out), retain=False)
         if self._schedule_watch is not None and "weekly_schedule" in payload:
             with self._lock:
-                self._schedule_watch.schedule_written(addr, now=self._now())
+                self._schedule_watch.schedule_written(
+                    addr, now=self._now(), since=self._wall_now().isoformat(timespec="seconds")
+                )
 
     # --- request dispatch -----------------------------------------------------------------------
 
@@ -2601,6 +2661,10 @@ class CoordinatorConfig:
     window_open_max_duration_s: float = WINDOW_OPEN_MAX_DURATION_S
     # Reads (``/get``) heads that may have restarted; never writes. Off by default.
     detect_schedule_loss: bool = False
+    # Reads the seven days back after a schedule write; never writes. Off by default.
+    verify_schedule_writes: bool = False
+    # Writes ``schedule_<day>`` where the head exposes it. Off by default.
+    schedule_day_writes: bool = False
     tick_interval_s: float = DEFAULT_TICK_INTERVAL_S
     max_writes_per_tick: int = 0
     # Boiler relay shadow mode: read only (no write path), so ON by default.
@@ -2776,6 +2840,22 @@ def load_coordinator_config(
                 False,
             )
         ),
+        verify_schedule_writes=_parse_bool(
+            _pick(
+                "verify_schedule_writes",
+                "verify_schedule_writes",
+                "DANFOSS_VERIFY_SCHEDULE_WRITES",
+                False,
+            )
+        ),
+        schedule_day_writes=_parse_bool(
+            _pick(
+                "schedule_day_writes",
+                "schedule_day_writes",
+                "DANFOSS_SCHEDULE_DAY_WRITES",
+                False,
+            )
+        ),
         tick_interval_s=float(
             _pick(
                 "tick_interval_s",
@@ -2944,6 +3024,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--detect-schedule-loss", dest="detect_schedule_loss", action="store_true", default=None
     )
     parser.add_argument(
+        "--verify-schedule-writes", dest="verify_schedule_writes", action="store_true", default=None
+    )
+    parser.add_argument(
+        "--schedule-day-writes", dest="schedule_day_writes", action="store_true", default=None
+    )
+    parser.add_argument(
         "--window-open-max-duration-s",
         dest="window_open_max_duration_s",
         type=float,
@@ -3013,6 +3099,8 @@ def run_coordinator(
         propagate_window_open=config.propagate_window_open,
         window_open_max_duration_s=config.window_open_max_duration_s,
         detect_schedule_loss=config.detect_schedule_loss,
+        verify_schedule_writes=config.verify_schedule_writes,
+        schedule_day_writes=config.schedule_day_writes,
         tick_interval_s=config.tick_interval_s,
         max_writes_per_tick=config.max_writes_per_tick,
         relay_shadow=config.relay_shadow,

@@ -120,6 +120,12 @@ Every write stage is **closed by default**:
   - `--detect-schedule-loss` (`DANFOSS_DETECT_SCHEDULE_LOSS`): reads (`/get`, never `/set`) a head
     that may have restarted and publishes the heads without a schedule on `bridge/schedule_watch`.
     See [`docs/schedule-watch.md`](docs/schedule-watch.md). A real loss has not been tried yet.
+  - `--verify-schedule-writes` (`DANFOSS_VERIFY_SCHEDULE_WRITES`): after a schedule write, reads the
+    seven days back from each head and publishes `verified`, `different` or `unknown` on the same
+    topic. Reads only, repairs nothing. Not tried after a real write yet.
+  - `--schedule-day-writes` (`DANFOSS_SCHEDULE_DAY_WRITES`): writes `schedule_<day>` instead of
+    `weekly_schedule` to the heads that expose it (Zigbee2MQTT 2.14.4 or later), so that a day sent
+    to a sleeping head is kept for its next wake-up. Not tried on a real head yet.
 
 Arm a room only for a supervised real-hardware trial, by its `room_id`:
 

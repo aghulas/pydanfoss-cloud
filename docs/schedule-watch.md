@@ -1,4 +1,4 @@
-# Detecting a head that lost its schedule
+# Reading the schedule held by a head: loss, and check after a write
 
 **Status: the read is proven on one real head (28/12/2026). What a head without a schedule answers
 is still assumed.**
@@ -36,10 +36,10 @@ that field, even when the day is empty. An empty value in the cache proves nothi
 
 ```json
 {"heads": {"<address>": {"status": "lost", "reason": "clock_lost", "since": "2027-01-11T08:12:00+01:00",
-  "empty_days": ["monday"], "name": "head_1", "room_id": "room-1234"}}}
+  "empty_days": ["monday"], "different_days": [], "name": "head_1", "room_id": "room-1234"}}}
 ```
 
-`status`: `pending`, `lost` or `unknown`. An empty `heads` means nothing is under watch, not that
+`status`: `pending`, `lost` or `unknown` (more with the check after a write, below). An empty `heads` means nothing is under watch, not that
 every schedule was checked. The view is taken back at restart. Turning the option off leaves the
 last message on the broker.
 
@@ -47,9 +47,52 @@ last message on the broker.
 
 - The signals can be missed while the coordinator is stopped or disconnected.
 - A head whose signals are all missed is never read: this is not a periodic audit.
-- The content of the days is not compared with the stored schedule.
+- The content of the days is compared with the stored schedule only with
+  `--verify-schedule-writes` (below).
 
-## Supervised trial, before turning it on for every room
+## Check after a schedule write
+
+**Status: synthetic tests only. Not tried after a real write.**
+
+The response to a schedule request says that each head confirmed its *mode*. It does not say that
+the seven days arrived. `--verify-schedule-writes` (`verify_schedule_writes`,
+`DANFOSS_VERIFY_SCHEDULE_WRITES`), **off by default**, reads them back. It works without
+`--detect-schedule-loss`.
+
+Two minutes after the last day was sent, the seven days are read as above, one head at a time, and
+compared with the stored schedule. The result is on `bridge/schedule_watch`, with
+`"reason": "written"`:
+
+| `status` | Meaning |
+|---|---|
+| `pending` | written, not read yet |
+| `verified` | the seven answers match. Not read again until the next write or signal |
+| `different` | at least one answer differs: see `different_days` (and `empty_days`). Read again every six hours |
+| `unknown` | after three tries, at least one day had no answer and none differed |
+
+Silence is never counted as a success. Nothing is written again automatically: use
+`room/restore-schedule`. The comparison is about what the head applies: repeated entries that change
+nothing are ignored.
+
+Expect about two minutes per head (one day per tick), so a check of many rooms takes a while. A room
+in another mode (manual, pause, holiday) is checked once it is back in `schedule` mode.
+
+## Writing day by day
+
+**Status: synthetic tests only. Not tried on a real head.**
+
+`--schedule-day-writes` (`schedule_day_writes`, `DANFOSS_SCHEDULE_DAY_WRITES`), **off by default**,
+sends `{"schedule_monday": "00:00/17 08:00/21 18:30/17"}` instead of `weekly_schedule`, only to heads
+whose `bridge/devices` entry exposes the seven properties as writable. According to the Zigbee2MQTT
+converter, such a write is kept for a sleeping head, while a failed `weekly_schedule` is dropped.
+
+Zigbee2MQTT shows the text it sent before the head has it. With this option, `reported_schedules` in
+`room/get-schedule` therefore comes only from `weekly_schedule`, which is filled by real answers.
+
+Trial: one head, in a room in `schedule` mode, with both options on. Change the comfort temperature
+by 0.5 °C, expect `verified`, then put it back and expect `verified` again.
+
+## Supervised trial of the loss detection, before turning it on for every room
 
 One head, in a room in `schedule` mode, with the owner on site.
 
