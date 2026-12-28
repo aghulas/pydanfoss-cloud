@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -243,6 +245,140 @@ def test_holiday_end_unknown_is_no_false_alarm() -> None:
     # A head on its real week is not affected by an unknown end.
     ok = _read(_entry(), "2026-12-21T09:00:00+01:00")
     assert hs.compare_entry(ok, _ended(end=None), AFTER).status == hs.VERDICT_MATCH
+
+
+# --- last week of a holiday: the head's week is a rolling one ---------------------------------
+
+
+@pytest.fixture
+def paris(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The site's local time, whatever the machine's: weekdays and the end are local."""
+    monkeypatch.setenv("TZ", "Europe/Paris")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def _running(end: Any) -> dict[str, Any]:
+    return {"active": True, "temperature": 5.0, "end": end, "record": True}
+
+
+def _held(**other: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """A week at the holiday setpoint, but for the days given."""
+    return {**_flat(5.0), **other}
+
+
+def _at(days: dict[str, Any], read_at: str, mode: str = "holiday") -> dict[str, Any]:
+    return _read(_entry(days, mode=mode, source=1, current=5.0), read_at)
+
+
+SETBACK = [{"h": "00:00", "c": 17.0}]
+MONDAY = "2026-12-28T03:00:00+01:00"
+SUNDAY_MIDNIGHT = "2027-01-03T00:00:00+01:00"
+
+
+@pytest.mark.usefixtures("paris")
+@pytest.mark.parametrize("mode", ["holiday", "at_home"])
+def test_last_week_of_a_holiday_is_kept(mode: str) -> None:
+    # Ends Sunday 00:00, read the Monday before: Sunday already holds the normal week.
+    entry = _at(_held(sun=SETBACK), MONDAY, mode)
+    v = hs.compare_entry(entry, _running(SUNDAY_MIDNIGHT))
+    assert v.status == hs.VERDICT_HOLIDAY
+    # Two days left: every day from Saturday on is the normal week, across the week's wrap.
+    entry = _at(_held(sat=SETBACK, sun=SETBACK, mon=SETBACK, tue=SETBACK), "2026-12-31T09:00", mode)
+    assert hs.compare_entry(entry, _running("2027-01-02T00:00")).status == hs.VERDICT_HOLIDAY
+
+
+@pytest.mark.usefixtures("paris")
+def test_last_week_head_heating_during_the_holiday_is_reported() -> None:
+    home = _running(SUNDAY_MIDNIGHT)
+    heats = [{"h": "00:00", "c": 5.0}, {"h": "08:00", "c": 20.0}, {"h": "18:00", "c": 5.0}]
+    v = hs.compare_entry(_at(_held(wed=heats, sun=SETBACK), MONDAY), home)
+    assert v.status == hs.VERDICT_HOLIDAY_NOT_APPLIED and "08:00 20" in v.head["wed"]
+    # The last day before the end, up to its last minute, and the day of the read.
+    late = [{"h": "00:00", "c": 5.0}, {"h": "23:50", "c": 20.0}]
+    for days in (_held(sat=late), _held(mon=late)):
+        v = hs.compare_entry(_at(days, MONDAY), home)
+        assert v.status == hs.VERDICT_HOLIDAY_NOT_APPLIED
+    # Not labelled holiday: compared with its week, as before.
+    v = hs.compare_entry(_at(_held(wed=heats), MONDAY, "at_home"), home)
+    assert v.status == hs.VERDICT_DIFFERS
+
+
+@pytest.mark.usefixtures("paris")
+def test_holiday_ending_mid_day() -> None:
+    home = _running("2027-01-03T12:00:00+01:00")
+    resumes = [{"h": "00:00", "c": 5.0}, {"h": "12:00", "c": 17.0}]
+    assert hs.compare_entry(_at(_held(sun=resumes), MONDAY), home).status == hs.VERDICT_HOLIDAY
+    early = [{"h": "00:00", "c": 5.0}, {"h": "11:00", "c": 17.0}]
+    v = hs.compare_entry(_at(_held(sun=early), MONDAY), home)
+    assert v.status == hs.VERDICT_HOLIDAY_NOT_APPLIED
+    # Between six and seven days left, a weekday counts twice: the rest of today, and its morning
+    # next week.
+    read = "2026-12-27T18:00:00+01:00"
+    gap = [{"h": "00:00", "c": 5.0}, {"h": "13:00", "c": 20.0}, {"h": "17:00", "c": 5.0}]
+    assert hs.compare_entry(_at(_held(sun=gap), read), home).status == hs.VERDICT_HOLIDAY
+    for heats in (
+        [{"h": "00:00", "c": 5.0}, {"h": "20:00", "c": 20.0}],
+        [{"h": "00:00", "c": 5.0}, {"h": "08:00", "c": 20.0}, {"h": "10:00", "c": 5.0}],
+    ):
+        v = hs.compare_entry(_at(_held(sun=heats), read), home)
+        assert v.status == hs.VERDICT_HOLIDAY_NOT_APPLIED
+
+
+@pytest.mark.usefixtures("paris")
+def test_whole_week_judged_when_the_end_is_unknown_or_over_a_week_away() -> None:
+    entry = _at(_held(sun=SETBACK), MONDAY)
+    ends = (None, "?", "2027-01-04T03:00:00+01:00", "2027-02-01T00:00:00+01:00")
+    for end in ends:
+        v = hs.compare_entry(entry, _running(end))
+        assert v.status == hs.VERDICT_HOLIDAY_NOT_APPLIED, end
+        assert hs.compare_entry(_at(_flat(5.0), MONDAY), _running(end)).status == hs.VERDICT_HOLIDAY
+    assert hs.compare_entry(entry).status == hs.VERDICT_HOLIDAY_NOT_APPLIED  # older bridge
+
+
+@pytest.mark.usefixtures("paris")
+def test_running_holiday_that_cannot_be_judged_is_unknown() -> None:
+    normal = _at(_head_week(), "2027-01-03T00:20:00+01:00")
+    # Read after the end while the record still says running: the normal week may be right.
+    assert hs.compare_entry(normal, _running(SUNDAY_MIDNIGHT)).status == hs.VERDICT_UNKNOWN
+    # Not labelled holiday: its week is compared as usual.
+    normal["cloud"]["mode"] = "at_home"
+    assert hs.compare_entry(normal, _running(SUNDAY_MIDNIGHT)).status == hs.VERDICT_MATCH
+    # ... unless some days are still the holiday's.
+    mixed = _at(
+        {**_head_week(), "sat": _tr(("00:00", 5.0))}, "2027-01-03T00:20:00+01:00", "at_home"
+    )
+    assert hs.compare_entry(mixed, _running(SUNDAY_MIDNIGHT)).status == hs.VERDICT_UNKNOWN
+    # The end is known but not when the head was read.
+    assert hs.compare_entry(_at(_head_week(), "?"), _running(SUNDAY_MIDNIGHT)).status == (
+        hs.VERDICT_UNKNOWN
+    )
+    # A week never above the holiday needs neither.
+    for read in ("?", "2027-01-03T00:20:00+01:00"):
+        v = hs.compare_entry(_at(_flat(5.0), read), _running(SUNDAY_MIDNIGHT))
+        assert v.status == hs.VERDICT_HOLIDAY
+
+
+@pytest.mark.usefixtures("paris")
+def test_last_week_in_local_days_across_time_zones_and_dst() -> None:
+    # 23:30 UTC on Sunday is Monday 00:30 on site: Sunday is the day after the end.
+    entry = _at(_held(sun=SETBACK), "2026-12-27T23:30:00+00:00")
+    end_utc = "2027-01-02T23:00:00+00:00"
+    assert hs.compare_entry(entry, _running(end_utc)).status == hs.VERDICT_HOLIDAY
+    end_epoch = hs.parse_time(end_utc).timestamp()  # type: ignore[union-attr]
+    assert hs.compare_entry(entry, _running(end_epoch)).status == hs.VERDICT_HOLIDAY
+    # Clocks change on 2026-10-25 and 2027-03-28, inside the window: the end stays at local 00:00.
+    for read, end in (
+        ("2026-10-23T03:00:00+02:00", "2026-10-28T00:00:00+01:00"),
+        ("2027-03-26T03:00:00+01:00", "2027-03-31T00:00:00+02:00"),
+    ):
+        entry = _at(_held(wed=SETBACK, thu=SETBACK), read)
+        assert hs.compare_entry(entry, _running(end)).status == hs.VERDICT_HOLIDAY
+        late = [{"h": "00:00", "c": 5.0}, {"h": "23:30", "c": 17.0}]
+        v = hs.compare_entry(_at(_held(tue=late), read), _running(end))
+        assert v.status == hs.VERDICT_HOLIDAY_NOT_APPLIED
 
 
 def test_parse_time_and_holiday_end() -> None:
