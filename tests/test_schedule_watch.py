@@ -24,7 +24,7 @@ from pydanfoss_cloud.write_job import Z2M_SCHEDULE_DAY_NAMES
 
 TOPIC = f"{DEFAULT_BASE_TOPIC}/bridge/schedule_watch"
 GET = "zigbee2mqtt/head_a/get"
-DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+START = "monday"  # first day asked: ``_setup`` leaves ``saturday`` in the cache
 FULL = [{"time": 0, "heating_setpoint": 17}, {"time": 480, "heating_setpoint": 21}]
 CLOCK = {"system_status_code": "invalid_clock_information,low_battery"}
 
@@ -51,8 +51,21 @@ def _after(coord, clock, seconds: float) -> None:
     coord.tick()
 
 
+def _asked(tx: FakeTransport) -> list[tuple[str, str]]:
+    """Every read sent: ``(topic, weekday)``."""
+    out = []
+    for topic, payload, _retain in tx.published:
+        if topic.endswith("/get"):
+            [(key, value)] = json.loads(payload).items()
+            assert key.startswith("schedule_") and value == ""
+            out.append((topic, key.removeprefix("schedule_")))
+    return out
+
+
 def _gets(tx: FakeTransport) -> list[str]:
-    return [t for t, _p, _r in tx.published if t.endswith("/get")]
+    """Topics of the reads, the days of one head's read counted once."""
+    asked = _asked(tx)
+    return [t for i, (t, d) in enumerate(asked) if i == 0 or asked[i - 1][0] != t or d == START]
 
 
 def _heads(tx: FakeTransport) -> dict[str, Any]:
@@ -61,10 +74,14 @@ def _heads(tx: FakeTransport) -> dict[str, Any]:
     return {h["name"]: h for h in json.loads(raw)["heads"].values()}
 
 
-def _answer(tx: FakeTransport, transitions: list[dict[str, Any]], head: str = "head_a") -> None:
-    for day in DAYS:
-        tx.inject(f"zigbee2mqtt/{head}", _week(day, transitions))
-    tx.inject(f"zigbee2mqtt/{head}", _week("away_or_vacation", []))
+def _answer(tx: FakeTransport, coord, clock, transitions: list[dict[str, Any]]) -> None:
+    """The head answers the seven days, each one once asked, then goes back to ``saturday``."""
+    for _ in range(7):
+        topic, day = _asked(tx)[-1]
+        state = topic.removesuffix("/get")
+        tx.inject(state, _week(day, transitions))
+        _after(coord, clock, 1)
+    tx.inject(state, _week("saturday", transitions))
 
 
 def test_off_by_default() -> None:
@@ -84,24 +101,22 @@ def test_empty_week_is_lost_and_nothing_is_written() -> None:
     assert _gets(tx) == []  # the clock gets time to be set
     _after(coord, clock, SETTLE_S)
     assert _gets(tx) == [GET]
-    assert json.loads(tx.last(GET) or "") == {"weekly_schedule": ""}
+    assert _asked(tx) == [(GET, "monday")]
     assert _heads(tx)["head_a"]["status"] == "pending"
-    _answer(tx, [])
-    _after(coord, clock, 1)
+    _answer(tx, coord, clock, [])
     head = _heads(tx)["head_a"]
     assert (head["status"], head["reason"], head["room_id"]) == ("lost", "clock_lost", "r1")
     assert len(head["empty_days"]) == 7
     assert tx.sets() == []
 
 
-def test_schedule_present_clears_and_vacation_day_does_not_count() -> None:
+def test_schedule_present_clears() -> None:
     tx, coord, _store, clock = _setup()
     tx.inject(
         "zigbee2mqtt/bridge/event", {"type": "device_announce", "data": {"ieee_address": "0xA"}}
     )
     _after(coord, clock, SETTLE_S)
-    _answer(tx, FULL)
-    _after(coord, clock, 1)
+    _answer(tx, coord, clock, FULL)
     assert _heads(tx) == {}
     # Another announce soon after is ignored, a lost clock is not.
     tx.inject(
@@ -136,9 +151,38 @@ def test_one_head_at_a_time() -> None:
     _after(coord, clock, SETTLE_S)
     _after(coord, clock, 1)
     assert len(_gets(tx)) == 1
-    _answer(tx, FULL)
-    _after(coord, clock, 1)
+    _answer(tx, coord, clock, FULL)
     assert _gets(tx) == [GET, "zigbee2mqtt/head_b/get"]
+
+
+def test_days_are_asked_one_by_one_never_the_cached_one() -> None:
+    tx, coord, _store, clock = _setup()
+    # The cache already holds an empty monday: the same answer to monday would be invisible.
+    tx.inject("zigbee2mqtt/head_a", {**CLOCK, **_week("monday", [])})
+    _after(coord, clock, SETTLE_S)
+    assert _asked(tx) == [(GET, "tuesday")]
+    _after(coord, clock, 1)
+    assert len(_asked(tx)) == 1  # no answer yet: the next day waits
+    _answer(tx, coord, clock, [])
+    days = [day for _topic, day in _asked(tx)]
+    assert days == ["tuesday", "monday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    assert len(_heads(tx)["head_a"]["empty_days"]) == 7
+
+
+def test_partial_answer_and_vacation_day() -> None:
+    """One weekday answered, then silence: the verdict rests on that day alone."""
+    tx, coord, _store, clock = _setup()
+    tx.inject("zigbee2mqtt/head_a", CLOCK)
+    _after(coord, clock, SETTLE_S)
+    tx.inject("zigbee2mqtt/head_a", _week("away_or_vacation", []))
+    _after(coord, clock, 1)
+    assert len(_asked(tx)) == 1  # not an answer about a weekday
+    tx.inject("zigbee2mqtt/head_a", _week("monday", []))
+    _after(coord, clock, 1)
+    assert _asked(tx)[-1] == (GET, "tuesday")
+    _after(coord, clock, ANSWER_TIMEOUT_S)
+    head = _heads(tx)["head_a"]
+    assert (head["status"], head["empty_days"]) == ("lost", ["monday"])
 
 
 def test_waits_for_schedule_mode_armed_room_and_online_head() -> None:
@@ -173,15 +217,13 @@ def test_lost_head_is_read_again_after_a_schedule_write() -> None:
     tx, coord, _store, clock = _setup()
     tx.inject("zigbee2mqtt/head_a", CLOCK)
     _after(coord, clock, SETTLE_S)
-    _answer(tx, [])
-    _after(coord, clock, 1)
+    _answer(tx, coord, clock, [])
     coord._publish_payload(coord._fleet[normalize_address("0xA")], {"weekly_schedule": {}})
     _after(coord, clock, 1)
     assert _heads(tx)["head_a"]["status"] == "lost"  # sending is not a proof
     _after(coord, clock, SETTLE_S)
     assert len(_gets(tx)) == 2
-    _answer(tx, FULL)
-    _after(coord, clock, 1)
+    _answer(tx, coord, clock, FULL)
     assert _heads(tx) == {}
 
 

@@ -691,7 +691,7 @@ class RoomCoordinator:
                 owner = owners.get(addr)
                 entry["name"] = self._addr_to_friendly.get(addr)
                 entry["room_id"] = owner.room_id if owner is not None else None
-            read_name = self._addr_to_friendly.get(to_read) if to_read is not None else None
+            read_name = self._addr_to_friendly.get(to_read[0]) if to_read is not None else None
 
         for addr in newly_lost:
             _LOGGER.warning(
@@ -699,9 +699,11 @@ class RoomCoordinator:
                 heads[addr]["name"],
                 ", ".join(heads[addr]["empty_days"]),
             )
-        if read_name is not None:
+        if to_read is not None and read_name is not None:
             self._tx.publish(
-                f"{self._source}/{read_name}/get", json.dumps({"weekly_schedule": ""}), retain=False
+                f"{self._source}/{read_name}/get",
+                json.dumps({f"schedule_{to_read[1]}": ""}),
+                retain=False,
             )
         # Never overwrite the previous run's view before it had time to come back.
         if self._schedule_watch_restored or mono >= self._schedule_watch_publish_from:

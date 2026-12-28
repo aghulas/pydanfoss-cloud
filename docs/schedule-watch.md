@@ -1,6 +1,7 @@
 # Detecting a head that lost its schedule
 
-**Status: tested with synthetic data only. Not yet tried on real hardware.**
+**Status: the read is proven on one real head (28/12/2026). What a head without a schedule answers
+is still assumed.**
 
 Danfoss states that a head loses its weekly schedule and its clock at every power cycle (battery
 change) or firmware update, and that the gateway must write them again
@@ -14,15 +15,20 @@ is **off by default**. It only reads: `/get`, never `/set`. It repairs nothing.
 
 1. **Signal**: `invalid_clock_information` in `system_status_code`, a `device_announce` or
    `device_joined` event, or the head going from offline to online. A signal is never a verdict.
-2. **Read**: two minutes later, `/get {"weekly_schedule": ""}`, one head at a time. Only heads that
-   are online, in an armed room, in `schedule` mode, with a stored schedule. The others wait.
+2. **Read**: two minutes later, `/get {"schedule_monday": ""}`, then the other weekdays, each one
+   after the previous answer, one head at a time. Only heads that are online, in an armed room, in `schedule` mode, with a stored schedule. The others wait.
 3. **Verdict**, from the head's own answers:
    - an empty weekday: `lost` (a written day always has its 00:00 transition);
    - weekdays with transitions: the schedule is there, the head leaves the list;
    - no answer after three reads: `unknown`. A loss already proven stays `lost`.
 
-Zigbee2MQTT repeats its cached week in every message, so a value counts only if it changes during
-the read. `lost` and `unknown` heads are read again every six hours, and after a schedule write.
+Zigbee2MQTT repeats its cache in every message, so a value counts only if it changes during the
+read. The day held in the cached `weekly_schedule` is never the next one asked: any other day changes
+that field, even when the day is empty. An empty value in the cache proves nothing.
+
+`schedule_<day>` needs Zigbee2MQTT 2.14.4 or later. With an older version the verdict is `unknown`.
+
+`lost` and `unknown` heads are read again every six hours, and after a schedule write.
 
 ## Output
 
@@ -47,9 +53,10 @@ last message on the broker.
 
 One head, in a room in `schedule` mode, with the owner on site.
 
-1. **Read only, nothing removed.** Send `/get {"weekly_schedule": ""}` to the head by hand. Record
-   the messages. Expected: one message per day, with the transitions written. If nothing changes,
-   stop: this read does not work with the installed version.
+1. **Read only, nothing removed. Done on 28/12/2026** (one head, one day, Zigbee2MQTT 2.14.4, head
+   held at a fixed setpoint). `/get {"weekly_schedule": ""}`: no visible answer in 12 minutes.
+   `/get {"schedule_monday": ""}`: answer within two seconds, equal to the stored schedule, although
+   the cache showed an empty monday.
 2. Turn the option on. Remove the batteries for one minute, put them back.
 3. Record: which signal arrives, after how long, and **what a head without a schedule answers**.
    An empty `transitions` list is assumed, not proven. If the head does not answer at all, the

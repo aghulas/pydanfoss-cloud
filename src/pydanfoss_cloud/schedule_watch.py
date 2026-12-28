@@ -8,12 +8,14 @@ Two steps, so that a hint is never published as a fact:
 
 1. A **signal** makes a head worth checking: ``invalid_clock_information`` in
    ``system_status_code``, a ``device_announce`` / ``device_joined`` event, or its return online.
-2. A **read** decides: the coordinator sends ``/get {"weekly_schedule": ""}`` to that one head.
-   The verdict comes from the head's own answers only.
+2. A **read** decides: the coordinator sends ``/get {"schedule_<day>": ""}`` to that one head, one
+   weekday after the other. The verdict comes from the head's own answers only. On real hardware
+   the whole-week read (``weekly_schedule``) got no answer, the one-day read did (28/12/2026).
 
-Zigbee2MQTT repeats its cached ``weekly_schedule`` in every state message, so a value proves
-something only when it CHANGES during a read. The head answers day by day, hence a normal read
-does change it. A read that changes nothing is ``unknown``, never "schedule present".
+Zigbee2MQTT repeats its cache in every state message, so a value proves something only when it
+CHANGES during a read. Each answer replaces ``weekly_schedule`` with the day it is about: asking
+for a day other than the cached one makes even an unchanged or empty day visible. A read that
+changes nothing is ``unknown``, never "schedule present".
 
 This module never writes: repairing the head stays a user action (``room/restore-schedule``).
 """
@@ -40,13 +42,13 @@ STATUS_UNKNOWN = "unknown"  # the head gave no usable answer
 _STATUSES = frozenset({STATUS_PENDING, STATUS_LOST, STATUS_UNKNOWN})
 
 SETTLE_S = 120.0  # let Zigbee2MQTT set the clock, or a schedule write end, before reading
-ANSWER_TIMEOUT_S = 180.0  # a sleeping head answers late
+ANSWER_TIMEOUT_S = 180.0  # per day asked: a sleeping head answers late
 RETRY_S = 600.0
 MAX_ATTEMPTS = 3
 RECHECK_S = 6 * 3600.0  # ``lost`` / ``unknown`` heads are read again at this pace
 QUIET_S = 3600.0  # a radio signal is ignored this long after a schedule was read as present
 
-# ``away_or_vacation`` is also requested by Zigbee2MQTT and is always empty: it must not count.
+# ``away_or_vacation`` can also be reported and is always empty: it must not count.
 _WEEKDAYS = frozenset(Z2M_SCHEDULE_DAY_NAMES.values())
 
 
@@ -63,6 +65,7 @@ class _Watch:
 @dataclass
 class _Read:
     addr: str
+    day: str  # weekday asked last
     deadline: float
     days: dict[str, bool] = field(default_factory=dict)  # weekday -> has transitions
 
@@ -144,8 +147,10 @@ class ScheduleWatch:
 
     # --- decision ------------------------------------------------------------------------------
 
-    def step(self, readable: Collection[str], *, now: float) -> tuple[str | None, list[str]]:
-        """Advance; return ``(head to read now, heads newly found without schedule)``.
+    def step(
+        self, readable: Collection[str], *, now: float
+    ) -> tuple[tuple[str, str] | None, list[str]]:
+        """Advance; return ``((head, weekday) to ask now, heads newly found without schedule)``.
 
         ``readable``: heads online, in an armed room that follows a stored schedule. The others
         keep waiting: outside the schedule mode, an empty week is not a fault.
@@ -161,6 +166,10 @@ class ScheduleWatch:
                 self._read = None
                 if self._conclude(read, now):
                     newly_lost.append(read.addr)
+            elif read.day in read.days:
+                read.day = self._next_day(read.addr, read.days)
+                read.deadline = now + ANSWER_TIMEOUT_S
+                return (read.addr, read.day), newly_lost
         if self._read is not None:
             return None, newly_lost
 
@@ -169,8 +178,16 @@ class ScheduleWatch:
             return None, newly_lost
         addr = min(due, key=lambda a: self._watch[a].due)
         self._watch[addr].attempts += 1
-        self._read = _Read(addr=addr, deadline=now + ANSWER_TIMEOUT_S)
-        return addr, newly_lost
+        day = self._next_day(addr, ())
+        self._read = _Read(addr=addr, day=day, deadline=now + ANSWER_TIMEOUT_S)
+        return (addr, day), newly_lost
+
+    def _next_day(self, addr: str, answered: Collection[str]) -> str:
+        """A weekday not answered yet, not the cached one: its answer could change nothing."""
+        text = self._last_week.get(addr)
+        cached = json.loads(text).get("days") if text else None
+        left = [d for d in Z2M_SCHEDULE_DAY_NAMES.values() if d not in answered]
+        return next((d for d in left if not isinstance(cached, list) or d not in cached), left[0])
 
     def _conclude(self, read: _Read, now: float) -> bool:
         """Record the verdict of a finished read; True when the head is newly ``lost``."""

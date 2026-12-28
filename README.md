@@ -119,7 +119,7 @@ Every write stage is **closed by default**:
     `window_open_external` propagation with max-duration cap.
   - `--detect-schedule-loss` (`DANFOSS_DETECT_SCHEDULE_LOSS`): reads (`/get`, never `/set`) a head
     that may have restarted and publishes the heads without a schedule on `bridge/schedule_watch`.
-    See [`docs/schedule-watch.md`](docs/schedule-watch.md). Not yet tried on real hardware.
+    See [`docs/schedule-watch.md`](docs/schedule-watch.md). A real loss has not been tried yet.
 
 Arm a room only for a supervised real-hardware trial, by its `room_id`:
 
