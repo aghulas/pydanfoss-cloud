@@ -62,6 +62,11 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.19.1** — `room_coordinator`: four fixes of the schedule watch; nothing changes with its options
+  off, the default. A head at fault is cleared by seven good answers only. A room is not read while a
+  schedule is being written to it, which could show a head as `different` by mistake. Heads that left
+  the network while the coordinator was stopped are dropped from the saved view, and a broker that
+  comes up late no longer has that view replaced by an empty one. Synthetic tests only.
 - **0.19.0** — `room_coordinator`: three options, all **off by default**; without them nothing changes.
   `--detect-schedule-loss` reads a head that may have restarted and tells when its weekly schedule is
   gone. `--verify-schedule-writes` reads the seven days back after a schedule write. Both only read
