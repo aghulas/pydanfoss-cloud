@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Unreleased** — `room_view` / `room_coordinator`: heads that may not react to an open window.
+- **0.21.0** — `room_view` / `room_coordinator`: heads that may not react to an open window.
   Each room of `bridge/rooms` gains `window_blind_heads`, the members reporting `radiator_covered`
   true (empty list otherwise), whatever `propagate_window_open` says: Danfoss disables the head's
   own window detection in covered-radiator mode. When an open window is propagated to such a head,
