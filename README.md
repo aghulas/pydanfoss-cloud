@@ -116,7 +116,9 @@ Every write stage is **closed by default**:
   - `--enable-holidays` (`DANFOSS_ENABLE_HOLIDAYS`): Stage 7 holiday edge automation (reconciled
     at startup and on ticks; publishes `bridge/holidays`).
   - `--propagate-window-open` (`DANFOSS_PROPAGATE_WINDOW_OPEN`): Stage 7 cross-room
-    `window_open_external` propagation with max-duration cap.
+    `window_open_external` propagation with max-duration cap. A head in covered-radiator mode may
+    ignore it: the log warns, and `bridge/rooms` lists such heads in `window_blind_heads` (with or
+    without this option, as their own window detection is disabled too).
   - `--detect-schedule-loss` (`DANFOSS_DETECT_SCHEDULE_LOSS`): reads (`/get`, never `/set`) a head
     that may have restarted and publishes the heads without a schedule on `bridge/schedule_watch`.
     See [`docs/schedule-watch.md`](docs/schedule-watch.md). A real loss has not been tried yet.

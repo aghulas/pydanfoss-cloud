@@ -62,6 +62,12 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `room_view` / `room_coordinator`: heads that may not react to an open window.
+  Each room of `bridge/rooms` gains `window_blind_heads`, the members reporting `radiator_covered`
+  true (empty list otherwise), whatever `propagate_window_open` says: Danfoss disables the head's
+  own window detection in covered-radiator mode. When an open window is propagated to such a head,
+  the order is still sent and the log warns that the head may ignore it. That a covered head
+  ignores `window_open_external` comes from another project's trial, not from our hardware.
 - **0.20.0** — `icon`: Danfoss Icon and Icon2 floor heating received through Zigbee2MQTT, **read
   only**. `decode_icon_descriptor` and `decode_icon_state` give an `IconDevice` and one `IconRoom` per
   room that exists: temperature, setpoint, output (`action`: heating, cooling, idle), battery, floor

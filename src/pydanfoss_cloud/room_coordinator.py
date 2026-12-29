@@ -1247,6 +1247,13 @@ class RoomCoordinator:
         if self._schedule_day_writes and addr in self._day_write_heads:
             out = day_write_payload(out)
         self._tx.publish(f"{self._source}/{friendly}/set", json.dumps(out), retain=False)
+        if payload.get("window_open_external") is True and dev.radiator_covered is True:
+            _LOGGER.warning(
+                "room coordinator: open window sent to %s (room %s), which is in covered-radiator "
+                "mode and may ignore it and keep heating",
+                friendly,
+                owner,
+            )
         if self._schedule_watch is not None and "weekly_schedule" in payload:
             with self._lock:
                 self._schedule_watch.schedule_written(

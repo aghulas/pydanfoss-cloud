@@ -172,3 +172,18 @@ def test_drift_detects_scheduled_setpoint_mismatch_against_schedule() -> None:
         now=fri_comfort,
     )
     assert view["drift"] == ["0xB"]
+
+
+def test_window_blind_heads_lists_only_members_reported_covered() -> None:
+    room = CoordinatorRoom(
+        room_id="r1", name="Living", prefix="zigbee2mqtt", members=("0xA", "0xB", "0xC", "0xD")
+    )
+    members = [
+        _head("0xa", radiator_covered=True),  # the address case differs from the store's
+        _head("0xB", radiator_covered=False),
+        _head("0xC"),  # never reported: unknown is not covered
+        _head("0xD", radiator_covered=True),
+    ]
+    members[3].online = False  # the last report is kept
+    assert build_room_view(room, members)["window_blind_heads"] == ["0xA", "0xD"]
+    assert build_room_view(room, members[1:3])["window_blind_heads"] == []
