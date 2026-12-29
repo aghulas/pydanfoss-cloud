@@ -723,6 +723,49 @@ def test_stage7_open_window_propagation_anti_loop_and_expiry() -> None:
     assert tx.sets() == [("zigbee2mqtt/head_b/set", {"window_open_external": False})]
 
 
+def test_window_blind_heads_published_without_propagation_and_followed() -> None:
+    """The list needs neither the window option nor an armed room, and follows the head's mode."""
+    tx, coord, _store, _clock = _setup_two_head_room(armed=())
+
+    def listed() -> list[str]:
+        coord.tick()
+        rooms = tx.last("danfoss-rooms/bridge/rooms")
+        assert rooms is not None
+        return json.loads(rooms)[0]["window_blind_heads"]
+
+    assert listed() == []
+    tx.inject("zigbee2mqtt/head_b", {"radiator_covered": True})
+    assert listed() == ["0xB"]
+    tx.inject("zigbee2mqtt/head_b", {"radiator_covered": False})
+    assert listed() == []
+    assert tx.sets() == []
+
+
+@pytest.mark.parametrize("covered", [True, False, None])
+def test_open_window_sent_to_covered_head_warns_once(
+    covered: bool | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    tx, coord, _store, clock = _setup_two_head_room(propagate_window_open=True)
+    if covered is not None:
+        tx.inject("zigbee2mqtt/head_b", {"radiator_covered": covered})
+    tx.published.clear()
+
+    def warnings() -> int:
+        return sum("covered-radiator" in r.getMessage() for r in caplog.records)
+
+    tx.inject("zigbee2mqtt/head_a", {"window_open_internal": "open"})
+    clock.mono += 60.0
+    coord.tick(now=clock.mono)
+    # The order still leaves: that the head ignores it is not proven on our hardware.
+    assert tx.sets() == [("zigbee2mqtt/head_b/set", {"window_open_external": True})]
+    assert warnings() == (1 if covered else 0)
+
+    # Closing sends the clear order without a second warning.
+    tx.inject("zigbee2mqtt/head_a", {"window_open_internal": "closed"})
+    assert tx.sets()[-1] == ("zigbee2mqtt/head_b/set", {"window_open_external": False})
+    assert warnings() == (1 if covered else 0)
+
+
 def test_config_flags_all_closed_by_default(tmp_path) -> None:
     args = build_arg_parser().parse_args([])
     cfg = load_coordinator_config(args)

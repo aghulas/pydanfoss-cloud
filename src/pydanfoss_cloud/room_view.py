@@ -177,6 +177,18 @@ def _drift_members(
     return drifting
 
 
+def window_blind_heads(room: CoordinatorRoom, members: Sequence[DanfossDevice]) -> list[str]:
+    """Member addresses that may not react to an open window: those in covered-radiator mode.
+
+    Danfoss disables the head's own window detection in that mode (AU417130778872, "Covered
+    Radiator Mode"). Such a head is also reported to ignore ``window_open_external``; that part is
+    not tried on our hardware. Only a head reporting ``radiator_covered`` true is listed, from its
+    last report, online or not: unknown is not covered.
+    """
+    covered = {normalize_address(d.id) for d in members if d.radiator_covered is True}
+    return [addr for addr in room.members if normalize_address(addr) in covered]
+
+
 def build_room_view(
     room: CoordinatorRoom,
     members: list[DanfossDevice],
@@ -189,7 +201,8 @@ def build_room_view(
 
     Shape matches what ``danfoss2mqtt`` already publishes (``group_id``, ``name``, ``home_id``,
     ``members``, ``temperature``, ``humidity``, ``setpoint``, ``setpoints``, ``mode``, ``heating``,
-    ``schedule``) plus ``home_name``, ``desired`` and ``drift`` (``docs/z2m-cloud-parity.md`` §5.1).
+    ``schedule``) plus ``home_name``, ``desired`` and ``drift`` (``docs/z2m-cloud-parity.md`` §5.1),
+    and ``window_blind_heads`` (:func:`window_blind_heads`).
     """
     agg = aggregate_room(
         Room(
@@ -233,6 +246,7 @@ def build_room_view(
         "desired": dict(room.desired),
         "drift": _drift_members(room, members, now=now),
         "reconcile_blocked": list(reconcile_blocked),
+        "window_blind_heads": window_blind_heads(room, members),
     }
 
 
