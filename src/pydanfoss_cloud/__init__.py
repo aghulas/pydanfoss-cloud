@@ -34,6 +34,14 @@ from .decode import (
     holiday_running,
     holiday_temperature,
 )
+from .icon import (
+    IconDevice,
+    IconRoom,
+    decode_icon_descriptor,
+    decode_icon_state,
+    is_icon_descriptor,
+    update_icon_descriptor,
+)
 from .keys import GatewayKey, async_fetch_gateway_keys
 from .messages import DanfossMessage, parse_messages
 from .room_coordinator import RoomCoordinator
@@ -96,6 +104,8 @@ __all__ = [
     "HeadOverlay",
     "HeadWriteResult",
     "HolidayValidationError",
+    "IconDevice",
+    "IconRoom",
     "RoomCoordinator",
     "RoomStore",
     "RoomStoreError",
@@ -116,6 +126,8 @@ __all__ = [
     "count_transitions",
     "decode_device",
     "decode_dp199",
+    "decode_icon_descriptor",
+    "decode_icon_state",
     "decode_operation",
     "decode_z2m_descriptor",
     "decode_z2m_state",
@@ -130,6 +142,7 @@ __all__ = [
     "encode_z2m_descriptor",
     "encode_z2m_set_command",
     "encode_z2m_state",
+    "is_icon_descriptor",
     "mqtt_dp_open",
     "mqtt_write_value",
     "parse_messages",
@@ -137,6 +150,7 @@ __all__ = [
     "programming_mode_to_z2m",
     "property_for_source",
     "run_setpoint_job",
+    "update_icon_descriptor",
     "validate_setpoint",
     "HEAD_APPLIED",
     "HEAD_MISMATCH",
