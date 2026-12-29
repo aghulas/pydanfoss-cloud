@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Unreleased** — `icon`: Danfoss Icon and Icon2 floor heating received through Zigbee2MQTT, **read
+- **0.20.0** — `icon`: Danfoss Icon and Icon2 floor heating received through Zigbee2MQTT, **read
   only**. `decode_icon_descriptor` and `decode_icon_state` give an `IconDevice` and one `IconRoom` per
   room that exists: temperature, setpoint, output (`action`: heating, cooling, idle), battery, floor
   temperature, humidity and fault. Invalid values (-327.68 without a floor sensor) are left out, and
