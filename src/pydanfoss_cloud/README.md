@@ -62,6 +62,11 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.19.2** — `z2m_contract`: only known Danfoss models are classified. Any other device naming
+  Danfoss as its vendor was guessed from its description: Icon and the Zigbee repeater passed for
+  writable heads, Icon2 for a room sensor. They are now ignored, like a device of another brand. An
+  Ally head without its Zigbee2MQTT definition is still known by its Zigbee model id
+  (`HEAD_ZIGBEE_MODELS`). No Icon, Icon2 or repeater at hand: synthetic tests only.
 - **0.19.1** — `room_coordinator`: four fixes of the schedule watch; nothing changes with its options
   off, the default. A head at fault is cleared by seven good answers only. A room is not read while a
   schedule is being written to it, which could show a head as `different` by mistake. Heads that left
