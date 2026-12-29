@@ -21,7 +21,10 @@ from .const import SETPOINT_MAX, SETPOINT_MIN, WHITE_LABEL_HEADS
 from .decode import DanfossDevice
 
 # Known Danfoss models across Zigbee2MQTT and Tuya path 1a.
-HEAD_MODELS = frozenset({"014G2461", "03wvrwpv", "Ally eTRV"})
+HEAD_MODELS = frozenset({"014G2461", "014G2463", "03wvrwpv", "Ally eTRV"})
+# Model ids an Ally head itself reports over Zigbee: all there is to go by before Zigbee2MQTT has a
+# definition for it. Trusted only when the device also names Danfoss as its maker.
+HEAD_ZIGBEE_MODELS = frozenset({"eTRV0100", "eTRV0101", "eTRV0103"})
 SENSOR_MODELS = frozenset({"014G2480", "mxzo5rhf"})
 # The boiler relay's Danfoss code number is 014G2479. 014G2400 is the Ally Gateway's, kept as an
 # alias: early captures used it for the relay, and bridges in service still publish it. BRL01 is the
@@ -250,6 +253,10 @@ def classify_z2m_descriptor(entry: dict[str, Any]) -> str | None:
     """Return ``"head"``, ``"sensor"``, or ``"relay"`` if ``entry`` is Danfoss, else ``None``.
 
     An Ally head sold under another brand (``WHITE_LABEL_HEADS``) is a ``"head"`` too.
+
+    Only known models are classified. Danfoss also makes Zigbee devices that are none of the three
+    (Icon and Icon2 floor heating controllers, a repeater): they give ``None``, like any device of
+    another brand. Guessing from the vendor or the description made writable heads of them.
     """
     danfoss_meta = entry.get("danfoss")
     if isinstance(danfoss_meta, dict) and danfoss_meta.get("category") in (
@@ -259,7 +266,6 @@ def classify_z2m_descriptor(entry: dict[str, Any]) -> str | None:
     ):
         return str(danfoss_meta["category"])
 
-    defn = entry.get("definition") or {}
     vendor, model = _descriptor_model(entry)
 
     if model in HEAD_MODELS or model in WHITE_LABEL_HEADS:
@@ -268,12 +274,9 @@ def classify_z2m_descriptor(entry: dict[str, Any]) -> str | None:
         return "sensor"
     if model in RELAY_MODELS:
         return "relay"
-    if "danfoss" in vendor:
-        desc = str(defn.get("description") or "").lower()
-        if "sensor" in desc or "humidity" in desc:
-            return "sensor"
-        if "relay" in desc or "boiler" in desc:
-            return "relay"
+    # A converter of the user's own may name the head as it likes: its Zigbee model id remains.
+    zigbee_model = str(entry.get("model_id") or "").strip()
+    if "danfoss" in vendor and (model in HEAD_ZIGBEE_MODELS or zigbee_model in HEAD_ZIGBEE_MODELS):
         return "head"
     return None
 
@@ -282,7 +285,8 @@ def decode_z2m_descriptor(entry: dict[str, Any]) -> DanfossDevice | None:
     """Build an initial ``DanfossDevice`` from a ``<prefix>/bridge/devices`` entry.
 
     Works identically for native ``zigbee2mqtt`` entries and ``danfoss2mqtt`` entries.
-    Returns ``None`` for non-Danfoss devices (e.g. a Sonoff router or Aqara contact sensor on z2m).
+    Returns ``None`` for non-Danfoss devices (e.g. a Sonoff router or Aqara contact sensor on z2m)
+    and for Danfoss models this library does not know (see ``classify_z2m_descriptor``).
     """
     category = classify_z2m_descriptor(entry)
     if category is None:
@@ -671,6 +675,7 @@ def encode_z2m_set_command(
 __all__ = [
     "EXERCISE_DAYS",
     "HEAD_MODELS",
+    "HEAD_ZIGBEE_MODELS",
     "RELAY_MODELS",
     "SENSOR_MODELS",
     "classify_z2m_descriptor",
