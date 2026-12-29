@@ -62,6 +62,14 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `icon`: Danfoss Icon and Icon2 floor heating received through Zigbee2MQTT, **read
+  only**. `decode_icon_descriptor` and `decode_icon_state` give an `IconDevice` and one `IconRoom` per
+  room that exists: temperature, setpoint, output (`action`: heating, cooling, idle), battery, floor
+  temperature, humidity and fault. Invalid values (-327.68 without a floor sensor) are left out, and
+  `reachable` is false for a thermostat the controller lost, whose last readings Zigbee2MQTT repeats.
+  Separate from `DanfossDevice`: `decode_z2m_descriptor` still answers `None` for them, so rooms,
+  relays and heat demand never see them, and no command can be built. No Icon at hand: written from
+  Danfoss's Zigbee API document, Zigbee2MQTT's code and messages published by owners.
 - **0.19.2** — `z2m_contract`: only known Danfoss models are classified. Any other device naming
   Danfoss as its vendor was guessed from its description: Icon and the Zigbee repeater passed for
   writable heads, Icon2 for a room sensor. They are now ignored, like a device of another brand. An
