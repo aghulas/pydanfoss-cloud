@@ -31,10 +31,12 @@ from __future__ import annotations
 import base64
 import dataclasses
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .decode import DanfossDevice, decode_fault
+from .const import SETPOINT_MAX, SETPOINT_MIN
+from .decode import _MODE_ACTIVE_KEY, DanfossDevice, decode_fault
 from .local import tunnel
 
 # ZCL clusters seen in DP 199 (docs/cloud-mqtt-interface.md §7).
@@ -203,17 +205,24 @@ _SENSOR_DP = {"temperature": "1", "battery": "4"}
 PUSHED_DP_TTL_S = 900.0
 
 _WORK_STATES = ("Heat", "NoHeat")
+# DP 2 values a head's report may carry (the keys the active setpoint is derived from).
+_MODES = frozenset(_MODE_ACTIVE_KEY)
 
 
 def decode_pushed_dps(dps: dict[str, Any]) -> dict[str, Any]:
-    """The heating DPs of a HEAD's report as ``DanfossDevice`` fields (``{}`` when it has none).
+    """The mode and heating DPs of a HEAD's report as ``DanfossDevice`` fields (``{}`` if none).
 
-    DP 3 ``work_state`` -> ``state``, DP 162 ``heat_supply_request`` -> ``heat_request``, DP 170
-    ``pi_heating_demand`` -> ``valve_opening`` (%). A value outside the official schema (an unknown
-    enum, a number out of 0-100) is left out: the polled value then stands. Only for a head: the
-    same DP numbers mean something else on a sensor or a relay.
+    DP 2 ``mode`` -> ``mode``, DP 3 ``work_state`` -> ``state``, DP 162 ``heat_supply_request`` ->
+    ``heat_request``, DP 170 ``pi_heating_demand`` -> ``valve_opening`` (%), DP 171 -> ``setpoint``
+    (the active one, hundredths of °C: a head reports it with its mode when its schedule moves on).
+    A value outside the official schema (an unknown enum, a number out of 0-100) is left out: the
+    polled value then stands. Only for a head: the same DP numbers mean something else on a sensor
+    or a relay.
     """
     out: dict[str, Any] = {}
+    mode = dps.get("2")
+    if isinstance(mode, str) and mode in _MODES:
+        out["mode"] = mode
     if dps.get("3") in _WORK_STATES:
         out["state"] = dps["3"]
     if isinstance(dps.get("162"), bool):
@@ -226,7 +235,24 @@ def decode_pushed_dps(dps: dict[str, Any]) -> dict[str, Any]:
         and 0 <= valve <= 100
     ):
         out["valve_opening"] = float(valve)
+    setpoint = dps.get("171")
+    if (
+        isinstance(setpoint, (int, float))
+        and not isinstance(setpoint, bool)
+        and math.isfinite(setpoint)
+        and SETPOINT_MIN <= setpoint / 100 <= SETPOINT_MAX
+    ):
+        out["setpoint"] = setpoint / 100
     return out
+
+
+_PER_MODE = "setpoints:"
+
+
+def _listed(dev: DanfossDevice, name: str) -> Any:
+    if name.startswith(_PER_MODE):
+        return dev.setpoints.get(name.removeprefix(_PER_MODE))
+    return getattr(dev, name)
 
 
 @dataclass
@@ -242,8 +268,13 @@ class HeadOverlay:
     ``read_at`` dates the ``device_fields`` that the device list also returns (``_POLLED_FIELD``),
     on the same monotonic clock as ``pushed``: past ``PUSHED_DP_TTL_S`` the list wins again.
 
-    ``pushed`` holds the heating DPs (``decode_pushed_dps``), each with the time of its push on a
-    monotonic clock: they win over the poll for ``PUSHED_DP_TTL_S`` only (``expire_pushed``).
+    ``pushed`` holds the mode and heating DPs (``decode_pushed_dps``) and what was read back after a
+    command (``merge_read_back``), each with its time on a monotonic clock: they win over the poll
+    for ``PUSHED_DP_TTL_S`` only (``expire_pushed``).
+
+    ``superseded`` goes with a read back: for each field, the values the late list may still return.
+    Any other value in the list is newer than the read back, which is then dropped at once; so is
+    it when the list returns the value read back, unless that value is also an old one.
     """
 
     device_fields: dict[str, Any] = field(default_factory=dict)
@@ -253,12 +284,48 @@ class HeadOverlay:
     updated: float = 0.0
     pushed: dict[str, tuple[Any, float]] = field(default_factory=dict)
     read_at: dict[str, float] = field(default_factory=dict)
+    superseded: dict[str, list[Any]] = field(default_factory=dict)
 
     def merge_pushed(self, fields: dict[str, Any], *, now: float) -> bool:
         """Keep the heating DPs of one report, dated ``now`` (monotonic). True if it had any."""
         for name, value in fields.items():
-            self.pushed[name] = (value, now)
+            self._put(name, value, now)
         return bool(fields)
+
+    def _put(self, name: str, value: Any, now: float) -> None:
+        self.device_fields.pop(name, None)  # an older value of the raw frame
+        self.read_at.pop(name, None)
+        self.superseded.pop(name, None)
+        self.pushed[name] = (value, now)
+
+    def merge_read_back(
+        self,
+        fields: dict[str, Any],
+        *,
+        polled: DanfossDevice,
+        now: float,
+        earlier: Iterable[Any] = (),
+    ) -> None:
+        """Keep fields just read for this head alone, after a command.
+
+        A per-mode setpoint is named ``setpoints:<mode key>``. ``polled`` is the head as last read
+        from the list, which may repeat for a while that value, the one published until now or an
+        ``earlier`` command's: see ``superseded``.
+        """
+        for name, value in fields.items():
+            late = [*self.superseded.get(name, []), _listed(polled, name), *earlier]
+            if name in self.pushed:
+                late.append(self.pushed[name][0])
+            elif name in self.device_fields:
+                late.append(self.device_fields[name])
+            self._put(name, value, now)
+            self.superseded[name] = late
+
+    def heard_since(self, name: str, at: float) -> bool:
+        """True if the head itself reported this field after ``at`` (monotonic)."""
+        pushed = None if name in self.superseded else self.pushed.get(name)
+        times = [self.read_at.get(name), pushed[1] if pushed is not None else None]
+        return any(t is not None and t > at for t in times)
 
     def merge(self, decoded: Dp199Decode, *, now: float, at: float | None = None) -> bool:
         """Merge one decoded frame. Returns True if it carried any surfaced value (so the caller
@@ -273,6 +340,8 @@ class HeadOverlay:
             if name in _DEVICE_FIELD:
                 key = _DEVICE_FIELD[name]
                 self.device_fields[key] = value
+                self.pushed.pop(key, None)  # older, whether pushed or read back after a command
+                self.superseded.pop(key, None)
                 if at is None:
                     self.read_at.pop(key, None)
                 elif key in _POLLED_FIELD:
@@ -311,11 +380,15 @@ class HeadOverlay:
                 if now - at > PUSHED_DP_TTL_S and self._differs(name, polled):
                     del self.read_at[name]
                     self.device_fields.pop(name, None)
+            for name, late in list(self.superseded.items()):
+                if name in self.pushed and _listed(polled, name) not in late:
+                    del self.pushed[name], self.superseded[name]
         self.pushed = {
             name: (value, at)
             for name, (value, at) in self.pushed.items()
             if now - at <= PUSHED_DP_TTL_S
         }
+        self.superseded = {n: late for n, late in self.superseded.items() if n in self.pushed}
 
     def _differs(self, name: str, polled: DanfossDevice) -> bool:
         dp, rounding = _POLLED_FIELD[name]
@@ -331,7 +404,15 @@ class HeadOverlay:
 
     def apply_to(self, dev: DanfossDevice) -> DanfossDevice:
         """A copy of ``dev`` with the overlay's device fields set (never mutates ``dev``)."""
-        fields = {**self.device_fields, **{name: value for name, (value, _) in self.pushed.items()}}
+        fields = dict(self.device_fields)
+        setpoints: dict[str, float] = {}
+        for name, (value, _) in self.pushed.items():
+            if name.startswith(_PER_MODE):
+                setpoints[name.removeprefix(_PER_MODE)] = value
+            else:
+                fields[name] = value
+        if setpoints:
+            fields["setpoints"] = {**dev.setpoints, **setpoints}
         if not fields:
             return dev
         return dataclasses.replace(dev, **fields)
