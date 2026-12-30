@@ -182,7 +182,22 @@ _LOCAL_ATTR = {
 }
 
 
-# How long a pushed heating DP wins over the device list. The list lags by minutes after a change,
+# Device fields read from the raw frame that the device list also returns -> its DP, and the largest
+# gap that is only rounding (the frame carries hundredths of °C where the list keeps tenths). The
+# operation mode, the faults and the ``local_attrs`` are not here: for those the head's own answer
+# stays the reference until it says otherwise.
+_POLLED_FIELD: dict[str, tuple[str, float]] = {
+    "temperature": ("24", 0.1),
+    "setpoint": ("171", 0.05),
+    "min_setpoint": ("27", 0.05),
+    "max_setpoint": ("18", 0.05),
+    "battery": ("34", 1.0),
+    "window_detection": ("116", 0.0),
+}
+# A room sensor returns the same two readings under other DP numbers.
+_SENSOR_DP = {"temperature": "1", "battery": "4"}
+
+# How long a pushed value wins over the device list. The list lags by minutes after a change,
 # so a poll made just after the push still returns the previous value. Past this delay the list wins
 # again: were a later push lost (link down), the head would otherwise show an old value for good.
 PUSHED_DP_TTL_S = 900.0
@@ -224,6 +239,9 @@ class HeadOverlay:
     merged. A push only overwrites the keys it actually carried (no optimistic state): quiet
     attributes keep their previous pushed value.
 
+    ``read_at`` dates the ``device_fields`` that the device list also returns (``_POLLED_FIELD``),
+    on the same monotonic clock as ``pushed``: past ``PUSHED_DP_TTL_S`` the list wins again.
+
     ``pushed`` holds the heating DPs (``decode_pushed_dps``), each with the time of its push on a
     monotonic clock: they win over the poll for ``PUSHED_DP_TTL_S`` only (``expire_pushed``).
     """
@@ -234,6 +252,7 @@ class HeadOverlay:
     raw: dict[str, int | None] = field(default_factory=dict)
     updated: float = 0.0
     pushed: dict[str, tuple[Any, float]] = field(default_factory=dict)
+    read_at: dict[str, float] = field(default_factory=dict)
 
     def merge_pushed(self, fields: dict[str, Any], *, now: float) -> bool:
         """Keep the heating DPs of one report, dated ``now`` (monotonic). True if it had any."""
@@ -241,14 +260,23 @@ class HeadOverlay:
             self.pushed[name] = (value, now)
         return bool(fields)
 
-    def merge(self, decoded: Dp199Decode, *, now: float) -> bool:
+    def merge(self, decoded: Dp199Decode, *, now: float, at: float | None = None) -> bool:
         """Merge one decoded frame. Returns True if it carried any surfaced value (so the caller
-        republishes), False for an empty/raw-only frame."""
+        republishes), False for an empty/raw-only frame.
+
+        ``now`` is the epoch kept in ``updated``; ``at`` the monotonic time of the push, from which
+        its values expire (``expire_pushed``). Without ``at`` they do not expire.
+        """
         changed = False
         for name, value in decoded.attributes.items():
             self.attributes[name] = value
             if name in _DEVICE_FIELD:
-                self.device_fields[_DEVICE_FIELD[name]] = value
+                key = _DEVICE_FIELD[name]
+                self.device_fields[key] = value
+                if at is None:
+                    self.read_at.pop(key, None)
+                elif key in _POLLED_FIELD:
+                    self.read_at[key] = at
                 changed = True
             if name in _LOCAL_ATTR:
                 self.local_attrs[_LOCAL_ATTR[name]] = value
@@ -270,17 +298,36 @@ class HeadOverlay:
             self.updated = now
         return changed
 
-    def expire_pushed(self, *, now: float) -> None:
-        """Forget the heating DPs pushed more than ``PUSHED_DP_TTL_S`` before ``now``.
+    def expire_pushed(self, *, now: float, polled: DanfossDevice | None = None) -> None:
+        """Forget the values pushed more than ``PUSHED_DP_TTL_S`` before ``now``.
 
         To call when a new poll arrives, and only then: until something newer is read, the pushed
-        value is still the last one known.
+        value is still the last one known. ``polled`` is the head as just read from the device list:
+        a value of the raw frame is forgotten only if the list returns that same DP with another
+        value. One the list does not return, or returns rounded, is kept.
         """
+        if polled is not None:
+            for name, at in list(self.read_at.items()):
+                if now - at > PUSHED_DP_TTL_S and self._differs(name, polled):
+                    del self.read_at[name]
+                    self.device_fields.pop(name, None)
         self.pushed = {
             name: (value, at)
             for name, (value, at) in self.pushed.items()
             if now - at <= PUSHED_DP_TTL_S
         }
+
+    def _differs(self, name: str, polled: DanfossDevice) -> bool:
+        dp, rounding = _POLLED_FIELD[name]
+        if polled.is_sensor:
+            dp = _SENSOR_DP.get(name, dp)
+        value = getattr(polled, name)
+        if value is None or polled.dps.get(dp) is None:
+            return False
+        kept = self.device_fields.get(name)
+        if isinstance(value, bool) or isinstance(kept, bool) or kept is None:
+            return bool(value != kept)
+        return bool(abs(value - kept) >= rounding - 1e-6)
 
     def apply_to(self, dev: DanfossDevice) -> DanfossDevice:
         """A copy of ``dev`` with the overlay's device fields set (never mutates ``dev``)."""

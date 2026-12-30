@@ -62,6 +62,13 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `cloud_dp199` / `bridge_daemon`: the values read from a pushed raw frame (DP 199)
+  no longer hide the device list for good. The temperature, the setpoint and its bounds, the battery
+  and the window detection of a device win over the list for 15 minutes (`PUSHED_DP_TTL_S`); then a
+  different value in the list replaces them. Before, they stayed until the next push: with the
+  cloud-MQTT link down, a head could show an old temperature or setpoint without end. A difference
+  of rounding only is ignored, so the temperature keeps its hundredths. The operation mode, the
+  faults and the attributes the list does not return are unchanged.
 - **0.22.0** — `cloud_dp199` / `bridge_daemon`: heating state without the device list's delay.
   With `cloud_mqtt_listen` on, the bridge also reads the three heating DPs a head pushes already
   decoded: DP 3 (`running_state`), DP 162 (`heat_required`) and DP 170 (`pi_heating_demand`). A
