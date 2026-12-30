@@ -171,6 +171,23 @@ def category_of(category: str | None) -> str:
     return "other"
 
 
+# DP 158 ``ext_measured_rs`` when no external temperature is fed to the head: the value that turns
+# the function off, or the Zigbee "invalid" marker.
+_NO_EXTERNAL_TEMPERATURE = (-8000, -32768)
+
+
+def external_temperature_fed(value: Any) -> bool | None:
+    """Whether DP 158 / attribute 0x4015 holds a temperature; None if it is not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value not in _NO_EXTERNAL_TEMPERATURE
+
+
+# How far above its setpoint (°C) a room must be for a ``Heat`` with a closed valve and no demand to
+# be disbelieved (``DanfossDevice.heating``). Covers the head's own regulation offset.
+HEAT_CONTRADICTED_MARGIN_C = 3.0
+
+
 @dataclass
 class DanfossDevice:
     """Normalised model of a Danfoss Ally device (read-only)."""
@@ -195,6 +212,9 @@ class DanfossDevice:
     load_balancing_enable: bool | None = None
     # Zigbee2MQTT `radiator_covered` (True = room-sensor mode, False = offset mode); None = unknown
     radiator_covered: bool | None = None
+    # An external temperature is fed to the head (DP 158), so its own reading is not the room's
+    external_temperature: bool | None = None
+    preheating: bool | None = None  # DP 123: heating now for its next setpoint
     heat_request: bool | None = None  # DP 162 heat_supply_request
     # True when the head's last state message shows an adaptation run in a room clearly above its
     # setpoint (``z2m_contract.is_adaptation_only``): its open valve is then not a heat demand.
@@ -270,16 +290,44 @@ class DanfossDevice:
         or a cracked-valve reading (real hardware R-1, 2026-11-18: ``NoHeat`` with the valve at 1 %
         while the room sat above its active setpoint). Falls back to the valve opening when DP 3 is
         absent (older firmware), and is ``None`` when neither is known.
+
+        One exception, on the cloud only: a ``Heat`` everything else contradicts
+        (``_heat_contradicted``) is not heating.
         """
         if isinstance(self.state, str):
             s = self.state.strip().lower()
             if s in ("heat", "heating"):
-                return True
+                return not self._heat_contradicted
             if s in ("noheat", "no_heat", "idle", "off"):
                 return False
         if self.valve_opening is not None:
             return self.valve_opening > 0
         return None
+
+    @property
+    def _heat_contradicted(self) -> bool:
+        """True when the cloud's ``Heat`` cannot be a heating head.
+
+        Real hardware, 2026-12-30: a head set to covered-radiator mode with no external temperature
+        showed ``Heat`` for 15 minutes, valve closed, no heat demand, room 7 °C above its setpoint;
+        ``NoHeat`` came back with the mode. A closed valve alone proves nothing (a head that is
+        about to heat shows the same), hence the narrow rule: covered mode, no external temperature,
+        no preheat, a margin above the setpoint, each of them known. A list that shows a demand or
+        an open valve wins over older pushed values. A head on Zigbee2MQTT is never judged: it
+        does not report ``external_temperature`` nor ``preheating``.
+        """
+        return (
+            self.radiator_covered is True
+            and self.external_temperature is False
+            and self.preheating is False
+            and self.valve_opening == 0
+            and self.heat_request is False
+            and not _bool(self.dps.get("162"))
+            and not _num(self.dps.get("170"))
+            and self.temperature is not None
+            and self.setpoint is not None
+            and self.temperature >= self.setpoint + HEAT_CONTRADICTED_MARGIN_C
+        )
 
 
 def _int(v: Any) -> int | None:
@@ -372,6 +420,9 @@ def _apply_dps(d: DanfossDevice, dps: dict[str, Any]) -> None:
     d.heat_request = _bool(dps.get("162"))
     d.child_lock = _bool(dps.get("30"))
     d.window_detection = _bool(dps.get("116"))
+    d.radiator_covered = _bool(dps.get("159"))
+    d.external_temperature = external_temperature_fed(dps.get("158"))
+    d.preheating = _bool(dps.get("123"))
     d.max_setpoint = _num(dps.get("18"), 10)
     d.min_setpoint = _num(dps.get("27"), 10)
     d.schedule_active, d.preheat = decode_operation(dps.get("172"))

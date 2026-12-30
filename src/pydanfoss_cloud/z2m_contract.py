@@ -176,6 +176,8 @@ def encode_z2m_state(
         out["window_open"] = dev.window_open
     if dev.window_detection is not None:
         out["window_open_feature"] = dev.window_detection
+    if dev.radiator_covered is not None:
+        out["radiator_covered"] = dev.radiator_covered
     if dev.child_lock is not None:
         out["keypad_lockout"] = "lock" if dev.child_lock else "unlock"
     if dev.max_setpoint is not None:

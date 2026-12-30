@@ -62,6 +62,18 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.24.0** (not released) — `cloud_dp199` / `bridge_daemon` / `decode`: live temperature, and no
+  heating shown on a `Heat` nothing confirms. No request is added to the account.
+  - Pushed readings, with `cloud_mqtt_listen` on: the temperature of a head (DP 169, hundredths) and the
+    temperature, humidity and battery of a room sensor (DP 1, 2, 4). They win over the list for 15
+    minutes, then a different value in the list replaces them, as for the raw frame. The room's
+    temperature follows at the next poll.
+  - `DanfossDevice.heating` is false when the cloud says `Heat` (DP 3) for a head in covered-radiator mode
+    with no external temperature and no preheat, while the valve is at 0 %, the head asks for no heat and
+    the room is at least 3 °C above the setpoint. Seen on real hardware on 2026-12-30. Any missing value
+    leaves the cloud's answer.
+  - `radiator_covered` is read from the device list (DP 159) and published.
+  Synthetic tests only: not run on a live installation yet.
 - **0.23.0** — `bridge_health` (new), `bridge_daemon`, `cloud_dp199`: the bridge when its
   reads go wrong or come late. The number of polls does not change.
   - Cloud outage: a device neither read nor heard for 30 minutes (`STALE_AFTER_S`, three polls if
