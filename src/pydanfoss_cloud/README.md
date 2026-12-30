@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Unreleased** — `cloud_dp199` / `bridge_daemon`: heating state without the device list's delay.
+- **0.22.0** — `cloud_dp199` / `bridge_daemon`: heating state without the device list's delay.
   With `cloud_mqtt_listen` on, the bridge also reads the three heating DPs a head pushes already
   decoded: DP 3 (`running_state`), DP 162 (`heat_required`) and DP 170 (`pi_heating_demand`). A
   pushed value is published at once and wins over the list for 15 minutes (`PUSHED_DP_TTL_S`), as
