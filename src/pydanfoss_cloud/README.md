@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Unreleased (0.23.0)** — `bridge_health` (new), `bridge_daemon`, `cloud_dp199`: the bridge when its
+- **0.23.0** — `bridge_health` (new), `bridge_daemon`, `cloud_dp199`: the bridge when its
   reads go wrong or come late. The number of polls does not change.
   - Cloud outage: a device neither read nor heard for 30 minutes (`STALE_AFTER_S`, three polls if
     longer) is published `offline`; a head that still reports on cloud MQTT stays `online`.
