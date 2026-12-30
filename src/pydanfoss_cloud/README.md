@@ -62,6 +62,12 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased** — `cloud_dp199` / `bridge_daemon`: heating state without the device list's delay.
+  With `cloud_mqtt_listen` on, the bridge also reads the three heating DPs a head pushes already
+  decoded: DP 3 (`running_state`), DP 162 (`heat_required`) and DP 170 (`pi_heating_demand`). A
+  pushed value is published at once and wins over the list for 15 minutes (`PUSHED_DP_TTL_S`), as
+  the list returns it minutes late; then the list wins again, so that a lost push cannot leave an
+  old value for good. No request is added to the account. `bridge/rooms` still follows the list.
 - **0.21.0** — `room_view` / `room_coordinator`: heads that may not react to an open window.
   Each room of `bridge/rooms` gains `window_blind_heads`, the members reporting `radiator_covered`
   true (empty list otherwise), whatever `propagate_window_open` says: Danfoss disables the head's
