@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Unreleased** — `cloud_dp199` / `bridge_daemon`: the values read from a pushed raw frame (DP 199)
+- **0.22.1** — `cloud_dp199` / `bridge_daemon`: the values read from a pushed raw frame (DP 199)
   no longer hide the device list for good. The temperature, the setpoint and its bounds, the battery
   and the window detection of a device win over the list for 15 minutes (`PUSHED_DP_TTL_S`); then a
   different value in the list replaces them. Before, they stayed until the next push: with the
