@@ -23,19 +23,21 @@ import secrets
 import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from .bridge_health import CLOUD_TOPIC, START_RETRIES, FleetMemory, ReadHealth, stale_after
 from .client import (
+    CloudAuthError,
     CloudClient,
     CloudError,
     CloudWriteError,
     ScheduleValidationError,
     UnknownTargetError,
 )
-from .cloud_dp199 import HeadOverlay, decode_dp199, decode_pushed_dps
+from .cloud_dp199 import PUSHED_DP_TTL_S, HeadOverlay, decode_dp199, decode_pushed_dps
 from .const import (
     MODE_GROUP_SETPOINT_DP,
     SETPOINT_MAX,
@@ -43,7 +45,7 @@ from .const import (
     SETPOINT_STEP,
     WRITE_VERIFIED_PRODUCTS,
 )
-from .decode import DanfossDevice
+from .decode import DanfossDevice, apply_dps_overlay
 from .descriptor import (
     DESCRIPTOR_TOPIC,
     INFO_TOPIC,
@@ -62,6 +64,7 @@ from .head_settings import (
 )
 from .keys import async_fetch_gateway_keys
 from .mqtt_client import (
+    STATE_REFUSED,
     CloudMqttLink,
     GatewayRef,
     MqttCredentials,
@@ -75,7 +78,7 @@ from .relay_links import (
     link_confirmed,
     parse_room_link,
 )
-from .rooms import RoomState, aggregate_room, attach_room_sensors, isolated_head_sensors
+from .rooms import Room, RoomState, aggregate_room, attach_room_sensors, isolated_head_sensors
 from .sensor_rooms import (
     SENSOR_ROOM_KEY,
     SensorRooms,
@@ -228,6 +231,9 @@ class PahoMqttTransport:
         self._connected = False
         self._lock = threading.Lock()
         self._subscriptions: list[tuple[str, Callable[[str, str], None]]] = []
+        # Last ``bridge/state`` published: the broker replaces it by the last will when the
+        # connection drops, so it is sent again on reconnection.
+        self._last_state: str | None = None
 
     @property
     def connected(self) -> bool:
@@ -275,6 +281,8 @@ class PahoMqttTransport:
         client = self._client
         if client is None:
             raise RuntimeError("PahoMqttTransport is not connected")
+        if topic == f"{self._base}/bridge/state":
+            self._last_state = payload
         client.publish(topic, payload, qos=1 if retain else 0, retain=retain)
 
     def subscribe(self, topic: str, callback: Callable[[str, str], None]) -> None:
@@ -294,6 +302,8 @@ class PahoMqttTransport:
             topics = [topic for topic, _ in self._subscriptions]
         for topic in topics:
             client.subscribe(topic, qos=1)
+        if self._last_state is not None:
+            client.publish(f"{self._base}/bridge/state", self._last_state, qos=1, retain=True)
         _LOGGER.info("danfoss2mqtt: connected to Mosquitto %s:%d", self._host, self._port)
 
     def _on_disconnect(self, _client: Any, _userdata: Any, rc: int) -> None:
@@ -346,6 +356,20 @@ class StandaloneDanfoss2MqttDaemon:
         # Last device given to ``publish_device``, WITHOUT the overlay: the base a push is laid on,
         # so that an overlay value forgotten since does not come back through the base.
         self._bare: dict[str, DanfossDevice] = {}
+        # Freshness: when each device was last read from the list, and last heard on cloud MQTT
+        # (monotonic). With ``stale_after_s`` set (the run loop does), a device neither read nor
+        # heard for that long is published offline. ``_shown_online`` is what was last published.
+        self.stale_after_s: float | None = None
+        self._read_at: dict[str, float] = {}
+        self._heard_at: dict[str, float] = {}
+        self._shown_online: dict[str, bool] = {}
+        self.listener_logged_in = False  # the listener's own login was done (one per run)
+        self.last_push_at: float | None = None  # epoch of the last report used, any head
+        # Devices the last read did not return, published as last known.
+        self._kept: frozenset[str] = frozenset()
+        # What each room last showed, to republish ``bridge/rooms`` on a push only if it changed.
+        self._room_shown: dict[str, tuple[Any, ...]] = {}
+        self._rooms_sent: str | None = None
         # Pushes arrive on the cloud-MQTT thread while the poll publishes from the event loop.
         self._publish_lock = threading.RLock()
         # Head settings: closed by default (``head_settings``). ``write_link`` is the publishing
@@ -391,6 +415,10 @@ class StandaloneDanfoss2MqttDaemon:
         """True if ``dev`` belongs to a room (from the last rooms build)."""
         return dev.id in self._grouped
 
+    def room_members(self, group_id: str) -> tuple[str, ...]:
+        """Heads of a room, from the last rooms build (empty if unknown)."""
+        return next((r.members for r in self._last_rooms if r.group_id == group_id), ())
+
     def mqtt_ready(self, dev: DanfossDevice) -> bool:
         """True if the publishing cloud-MQTT link can reach ``dev``'s gateway right now."""
         link = self.write_link
@@ -434,8 +462,21 @@ class StandaloneDanfoss2MqttDaemon:
             return [SENSOR_ROOM_KEY]
         return []
 
-    def publish_sensor_rooms(self, sensor_rooms: dict[str, dict[str, Any]]) -> None:
-        """Publish ``bridge/sensor_rooms`` (retained) and keep it as the known sensor rooms."""
+    def publish_sensor_rooms(
+        self, sensor_rooms: dict[str, dict[str, Any]], *, kept: frozenset[str] | None = None
+    ) -> None:
+        """Publish ``bridge/sensor_rooms`` (retained) and keep it as the known sensor rooms.
+
+        ``kept`` names the sensors this read did not return (by default, those of the last read):
+        their last entry is kept.
+        """
+        if kept is None:
+            kept = self._kept
+        self._kept = kept
+        sensor_rooms = {
+            **{sid: entry for sid, entry in self._sensor_rooms.items() if sid in kept},
+            **sensor_rooms,
+        }
         self._sensor_rooms = {sid: dict(entry) for sid, entry in sensor_rooms.items()}
         self._transport.publish(
             f"{self._base}/bridge/sensor_rooms",
@@ -471,11 +512,20 @@ class StandaloneDanfoss2MqttDaemon:
         """Publish one ``bridge/event`` (NOT retained: an event, not a state)."""
         self._transport.publish(f"{self._base}/bridge/event", json.dumps(event), retain=False)
 
-    def start(self) -> None:
-        """Announce bridge online and subscribe to ``+/set`` and ``bridge/request/+``."""
-        self._transport.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
+    def start(self, *, announce: bool = True) -> None:
+        """Announce bridge online and subscribe to ``+/set`` and ``bridge/request/+``.
+
+        ``announce=False`` leaves ``bridge/state`` to ``announce_online``: until a first read, the
+        states retained on the broker are those of an earlier run.
+        """
+        if announce:
+            self.announce_online()
         self._transport.subscribe(f"{self._base}/+/set", self._handle_set)
         self._transport.subscribe(f"{self._base}/bridge/request/+", self._handle_bridge_request)
+
+    def announce_online(self) -> None:
+        """Publish ``bridge/state`` online (retained)."""
+        self._transport.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
 
     def stop(self) -> None:
         """Mark bridge offline on clean shutdown."""
@@ -491,6 +541,7 @@ class StandaloneDanfoss2MqttDaemon:
         relays: dict[str, list[dict[str, Any]]] | None = None,
         head_sensors: dict[str, str] | None = None,
         device_rooms: dict[str, str] | None = None,
+        kept: frozenset[str] = frozenset(),
     ) -> None:
         """Publish ``bridge/devices``, ``bridge/rooms``, ``bridge/holidays``, ``bridge/relays`` and
         all device states.
@@ -508,6 +559,9 @@ class StandaloneDanfoss2MqttDaemon:
 
         ``device_rooms`` maps a device to its Tuya room id (``DeviceRooms``), published as
         ``danfoss.room_id`` on each head's entry (read only; ``None`` or ``{}`` keeps the last map).
+
+        ``kept`` names the devices of ``devices`` that this read did NOT return (``FleetMemory``):
+        they are published as last known, and what was known of their rooms and links is kept too.
         """
         with self._publish_lock:
             self._publish_fleet(
@@ -519,6 +573,7 @@ class StandaloneDanfoss2MqttDaemon:
                 relays=relays,
                 head_sensors=head_sensors,
                 device_rooms=device_rooms,
+                kept=kept,
             )
 
     def _publish_fleet(
@@ -532,11 +587,40 @@ class StandaloneDanfoss2MqttDaemon:
         relays: dict[str, list[dict[str, Any]]] | None,
         head_sensors: dict[str, str] | None,
         device_rooms: dict[str, str] | None,
+        kept: frozenset[str],
     ) -> None:
         now = time.monotonic()
+        self._kept = kept
         self._bare = {d.id: d for d in devices}
+        self._read_at = {
+            d.id: self._read_at.get(d.id, now) if d.id in kept else now for d in devices
+        }
+        for table in (self._heard_at, self._shown_online):
+            for gone in table.keys() - self._bare.keys():
+                table.pop(gone)
         for dev_id, overlay in self._cloud_overlay.items():
-            overlay.expire_pushed(now=now, polled=self._bare.get(dev_id))
+            if dev_id not in kept:
+                overlay.expire_pushed(now=now, polled=self._bare.get(dev_id))
+        if kept:
+            if rooms is not None:
+                known = {r.group_id for r in rooms}
+                rooms = rooms + [
+                    r
+                    for r in self._last_rooms
+                    if r.group_id not in known and any(m in kept for m in r.members)
+                ]
+            if relays is not None:
+                relays = {**{k: v for k, v in self._relay_rooms.items() if k in kept}, **relays}
+            if head_sensors is not None:
+                head_sensors = {
+                    **{k: v for k, v in self._head_sensors.items() if k in kept},
+                    **head_sensors,
+                }
+            if device_rooms:
+                device_rooms = {
+                    **{k: v for k, v in self._head_rooms.items() if k in kept},
+                    **device_rooms,
+                }
         self._devices = {d.id: d for d in devices}
         if local_attrs is not None:
             self._local_attrs = dict(local_attrs)
@@ -588,37 +672,10 @@ class StandaloneDanfoss2MqttDaemon:
         )
 
         if rooms is not None:
-            rooms_payload = [
-                {
-                    "group_id": r.group_id,
-                    "name": r.name,
-                    "pid": r.pid,
-                    "home_id": r.home_gid,
-                    "members": list(r.members),
-                    "head_count": r.head_count,
-                    "online": r.online,
-                    "temperature": r.temperature,
-                    "setpoint": r.setpoint,
-                    "setpoints": dict(r.setpoints),
-                    "mode": r.mode,
-                    "heating": r.heating,
-                    "sensor": r.sensor,
-                }
-                for r in rooms
-            ]
-            self._transport.publish(
-                f"{self._base}/bridge/rooms",
-                json.dumps(rooms_payload),
-                retain=True,
-            )
-            # Additive, beside the unchanged ``bridge/rooms`` array: the rooms by key, for the
-            # descriptor's read pointers (a numeric index into the array would read another room).
             self._last_rooms = rooms
-            self._transport.publish(
-                f"{self._base}/{ROOMS_BY_ID_TOPIC}",
-                json.dumps(rooms_by_id(rooms)),
-                retain=True,
-            )
+            self._publish_rooms(always=True)
+        else:
+            self._publish_rooms(temperatures=True)
 
         if holidays is not None:
             self._transport.publish(
@@ -635,6 +692,128 @@ class StandaloneDanfoss2MqttDaemon:
                 self.publish_device(dev)
 
         self._publish_structure(devices)
+
+    def _effective(self, dev: DanfossDevice, now: float) -> DanfossDevice:
+        """``dev`` as published: the overlay laid on it, and offline once its values are too old."""
+        overlay = self._cloud_overlay.get(dev.id)
+        if overlay is not None:
+            dev = overlay.apply_to(dev)
+        if dev.online and self._is_stale(dev.id, now):
+            dev = replace(dev, online=False)
+        return dev
+
+    def _is_stale(self, dev_id: str, now: float) -> bool:
+        """True if the device was neither read nor heard for ``stale_after_s``."""
+        if self.stale_after_s is None:
+            return False
+        at = max(self._read_at.get(dev_id, now), self._heard_at.get(dev_id, 0.0))
+        return now - at > self.stale_after_s
+
+    def refresh_freshness(self) -> None:
+        """After a failed read: publish offline the devices whose last values are now too old, and
+        the rooms if anything they show changed (their temperature included)."""
+        with self._publish_lock:
+            now = time.monotonic()
+            for dev in list(self._bare.values()):
+                shown = self._shown_online.get(dev.id)
+                if shown is not None and shown != self._effective(dev, now).online:
+                    self._publish_device(dev)
+            self._publish_rooms(temperatures=True)
+
+    def _room_now(self, room: RoomState, now: float) -> RoomState:
+        """``room`` with its values taken from its heads as published, not from the list alone."""
+        members = [self._effective(self._bare[m], now) for m in room.members if m in self._bare]
+        if not members:
+            return room
+        fresh = aggregate_room(
+            Room(room.group_id, room.name, room.pid, room.home_gid or "", room.members), members
+        )
+        return replace(
+            fresh, home_gid=room.home_gid, sensor=room.sensor, head_count=room.head_count
+        )
+
+    def _publish_rooms(self, *, always: bool = False, temperatures: bool = False) -> None:
+        """Publish ``bridge/rooms`` and ``bridge/rooms_by_id`` from the heads as last published.
+
+        Without ``always``, only if a room's online flag, mode, setpoints or heating changed: a
+        temperature alone waits for the next poll (which asks for ``temperatures`` even when it
+        fails), or each report would resend every room.
+        """
+        if not always and not self._last_rooms:
+            return  # never read: the topic may hold the rooms of an earlier run
+        now = time.monotonic()
+        rooms = [self._room_now(r, now) for r in self._last_rooms]
+        shown = {
+            r.group_id: (r.online, r.mode, r.setpoint, r.heating, dict(r.setpoints)) for r in rooms
+        }
+        if not (always or temperatures) and shown == self._room_shown:
+            return
+        rooms_payload = [
+            {
+                "group_id": r.group_id,
+                "name": r.name,
+                "pid": r.pid,
+                "home_id": r.home_gid,
+                "members": list(r.members),
+                "head_count": r.head_count,
+                "online": r.online,
+                "temperature": r.temperature,
+                "setpoint": r.setpoint,
+                "setpoints": dict(r.setpoints),
+                "mode": r.mode,
+                "heating": r.heating,
+                "sensor": r.sensor,
+            }
+            for r in rooms
+        ]
+        payload = json.dumps(rooms_payload)
+        if not always and payload == self._rooms_sent:
+            return
+        self._transport.publish(f"{self._base}/bridge/rooms", payload, retain=True)
+        # Additive, beside the unchanged ``bridge/rooms`` array: the rooms by key, for the
+        # descriptor's read pointers (a numeric index into the array would read another room).
+        self._transport.publish(
+            f"{self._base}/{ROOMS_BY_ID_TOPIC}", json.dumps(rooms_by_id(rooms)), retain=True
+        )
+        self._room_shown = shown
+        self._rooms_sent = payload
+
+    def publish_cloud_health(self, payload: dict[str, Any]) -> None:
+        """Publish ``bridge/cloud`` (retained): how the reads of the cloud are going."""
+        self._transport.publish(f"{self._base}/{CLOUD_TOPIC}", json.dumps(payload), retain=True)
+
+    def apply_read_back(
+        self,
+        dev_id: str,
+        dps: dict[str, Any],
+        target: float,
+        *,
+        asked_at: float,
+        setting: str = "comfort",
+        earlier: Iterable[float] = (),
+    ) -> bool:
+        """Lay on a head what the per-device route returned after a setpoint command.
+
+        To call only once ``dps`` shows the command. True if the ACTIVE setpoint is ``target`` too;
+        while it is not, only the per-mode settings are taken: the route may still return the
+        active setpoint of before, that a push may already have replaced. ``asked_at`` is when the
+        read was sent (monotonic): a setpoint the head reported since is newer, and stays.
+        ``setting`` is the per-mode setting written, ``earlier`` the targets of the commands before.
+        """
+        with self._publish_lock:
+            bare = self._bare.get(dev_id)
+            if bare is None:
+                return True  # gone since: nothing left to follow
+            read = apply_dps_overlay(bare, dps)
+            fields: dict[str, Any] = {f"setpoints:{setting}": target}
+            reached = dps.get("171") is not None and read.setpoint == target
+            overlay = self._cloud_overlay.setdefault(dev_id, HeadOverlay())
+            if reached and not overlay.heard_since("setpoint", asked_at):
+                fields["setpoint"] = target
+            overlay.merge_read_back(fields, polled=bare, now=time.monotonic(), earlier=earlier)
+            self._publish_device(bare)
+            self._publish_rooms()
+            return reached
 
     def _publish_structure(self, devices: list[DanfossDevice]) -> None:
         """Publish ``bridge/info`` and ``bridge/descriptor`` (both retained), only when the
@@ -683,8 +862,8 @@ class StandaloneDanfoss2MqttDaemon:
     def _publish_device(self, dev: DanfossDevice) -> None:
         self._bare[dev.id] = dev
         overlay = self._cloud_overlay.get(dev.id)
-        if overlay is not None:
-            dev = overlay.apply_to(dev)
+        dev = self._effective(dev, time.monotonic())
+        self._shown_online[dev.id] = dev.online
         friendly = self._friendly_for(dev)
         self._by_friendly[friendly] = dev
         if dev.node_id:
@@ -740,11 +919,12 @@ class StandaloneDanfoss2MqttDaemon:
 
         ``cid`` is the head's Zigbee node id (``DanfossDevice.node_id``); ``dps`` the report's DP
         map. Two things are read from it: the raw Zigbee frame (DP ``"199"``, ``decode_dp199``) and
-        the heating DPs the gateway already decoded (3, 162, 170: ``decode_pushed_dps``), which the
-        device list returns minutes late. A no-op (returns ``None``) when the report carries
-        neither, or for a device that is not a known head. On success the head is republished in the
-        Z2M dialect and the updated device is returned. The HTTP-poll and local-tunnel paths are
-        untouched: this only fills the overlay when a push arrives.
+        the mode, setpoint and heating DPs the gateway already decoded (2, 3, 162, 170, 171:
+        ``decode_pushed_dps``), which the device list returns minutes late. A no-op (returns
+        ``None``) when the report carries neither, or for a device that is not a known head. On
+        success the head is republished in the Z2M dialect and the updated device is returned. The
+        HTTP-poll and local-tunnel paths are untouched: this only fills the overlay when a push
+        arrives.
         """
         if not cid or not isinstance(dps, dict):
             return None
@@ -766,8 +946,11 @@ class StandaloneDanfoss2MqttDaemon:
             surfaced = overlay.merge_pushed(pushed, now=at) or surfaced
             if not surfaced:
                 return None
+            self._heard_at[dev.id] = at
+            self.last_push_at = time.time()
             bare = self._bare.get(dev.id, dev)
             self._publish_device(bare)
+            self._publish_rooms()
             return overlay.apply_to(bare)
 
     def on_cloud_frame(self, gateway_id: str, frame: Any) -> None:
@@ -1240,11 +1423,16 @@ class DeviceRooms:
         self._read_at: dict[str, float] = {}
         self._conflicts = 0
 
-    async def read(self, client: CloudClient) -> dict[str, str]:
-        """Merged {devId: room_id} of every home known so far ({} when nothing is known)."""
+    async def read(
+        self, client: CloudClient, keep: frozenset[str] | set[str] = frozenset()
+    ) -> dict[str, str]:
+        """Merged {devId: room_id} of every home known so far ({} when nothing is known).
+
+        ``keep`` names homes absent from the last list that still count (``FleetMemory``).
+        """
         raw = getattr(client, "device_list_homes", None)
         homes = list(raw) if isinstance(raw, dict) else []
-        for gone in set(self._maps) - set(homes):
+        for gone in set(self._maps) - set(homes) - keep:
             self._maps.pop(gone, None)
             self._read_at.pop(gone, None)
         now = time.monotonic()
@@ -1324,10 +1512,15 @@ async def build_cloud_mqtt_listener(
 
     ident = client.mqtt_identity
     sess = client.session
-    if not _complete(ident, sess):
+    # One successful login at most: a session it left without uid/partnerIdentity would come back
+    # the same, and each login sends the account's owner a notice.
+    if not _complete(ident, sess) and not daemon.listener_logged_in:
         try:
             await client.async_login()
-        except CloudError:
+            daemon.listener_logged_in = True
+        except CloudError as err:
+            if isinstance(err, CloudAuthError):
+                daemon.listener_logged_in = True  # refused: not asked again and again
             _LOGGER.warning("cloud-mqtt listener: login failed; skipped", exc_info=True)
             return None
         ident = client.mqtt_identity
@@ -1367,6 +1560,173 @@ async def build_cloud_mqtt_listener(
         on_frame=daemon.on_cloud_frame,
         listen_only=listen_only,
     )
+
+
+# Reads of the per-device route after a setpoint command (seconds after the write), until it shows
+# the command: the device list keeps the previous setpoint for minutes. The active setpoint follows
+# the comfort setting by 1 to 2 minutes on real heads.
+READ_BACK_DELAYS_S = (10.0, 60.0, 120.0, 180.0)
+
+
+async def read_back_setpoint(
+    client: CloudClient,
+    daemon: StandaloneDanfoss2MqttDaemon,
+    head_ids: list[str],
+    dps: dict[str, int],
+    earlier: tuple[float, ...] = (),
+    delays: tuple[float, ...] = READ_BACK_DELAYS_S,
+) -> None:
+    """Follow a setpoint command on the per-device route and publish what the cloud read back.
+
+    One request per head and per delay, stopping for a head as soon as it shows the command. Only
+    what was read is published, never the asked value; a head that never shows it keeps the values
+    of the device list and of its own reports.
+    """
+    # The per-mode setting is the proof (DP 118 or 119); DP 16 and 109 only repeat it.
+    expected = {k: v for k, v in dps.items() if k in ("118", "119")}
+    if not expected:
+        return
+    setting = "comfort" if "118" in expected else "setback"
+    target = next(iter(expected.values())) / 10  # as written: tenths of °C
+    waiting = list(head_ids)
+    elapsed = 0.0
+    for delay in delays:
+        await asyncio.sleep(max(0.0, delay - elapsed))
+        elapsed = delay
+        for head_id in list(waiting):
+            asked_at = time.monotonic()
+            try:
+                read = await client.async_get_device_dps(head_id)
+            except Exception as err:  # noqa: BLE001 - a network error must not end the follow-up
+                _LOGGER.debug("danfoss2mqtt: setpoint read-back failed: %s", type(err).__name__)
+                continue
+            if not read or any(read.get(k) != v for k, v in expected.items()):
+                continue
+            if daemon.apply_read_back(
+                head_id, read, target, asked_at=asked_at, setting=setting, earlier=earlier
+            ):
+                waiting.remove(head_id)
+        if not waiting:
+            return
+
+
+# The cloud-MQTT link is looked at this often; a new one is built after a delay that doubles.
+LINK_CHECK_S = 30.0
+LINK_RETRY_S = 60.0
+LINK_RETRY_MAX_S = 1800.0
+# Credentials the broker refused: this is the user's real account, so far less often.
+LINK_REFUSED_RETRY_S = 900.0
+LINK_REFUSED_RETRY_MAX_S = 3600.0
+# A gateway the working link does not know: it may never have a local key.
+LINK_GATEWAY_RETRY_MAX_S = 21600.0
+
+
+NO_LINK, REFUSED, NEW_GATEWAY = "no link", "refused", "new gateway"
+_LINK_RETRY = {
+    NO_LINK: (LINK_RETRY_S, LINK_RETRY_MAX_S),
+    REFUSED: (LINK_REFUSED_RETRY_S, LINK_REFUSED_RETRY_MAX_S),
+    NEW_GATEWAY: (LINK_RETRY_S, LINK_GATEWAY_RETRY_MAX_S),
+}
+
+
+class CloudLinkKeeper:
+    """Keep the cloud-MQTT link alive: paho reconnects by itself, this covers what it cannot.
+
+    A link is built again when the first attempt failed (cloud or network down at start), when it
+    stopped for good on refused credentials, or when a head's gateway is unknown to it (a gateway
+    added since). ``build`` returns a link not started yet, or None.
+    """
+
+    def __init__(
+        self,
+        build: Callable[[], Awaitable[CloudMqttLink | None]],
+        attach: Callable[[CloudMqttLink | None], None],
+        gateways: Callable[[], set[str]],
+    ) -> None:
+        self._build = build
+        self._attach = attach
+        self._gateways = gateways
+        self.link: CloudMqttLink | None = None
+        # Per reason: the current delay and the time of the next try.
+        self._backoff: dict[str, tuple[float, float]] = {}
+        self._refused: CloudMqttLink | None = None  # the refused link already waited for
+
+    @property
+    def state(self) -> str:
+        return self.link.state if self.link is not None else "waiting"
+
+    def _reason(self) -> str | None:
+        if self.link is None:
+            return NO_LINK
+        if self.link.state == STATE_REFUSED:
+            return REFUSED
+        if self._gateways() - set(self.link.gateways):
+            return NEW_GATEWAY
+        return None
+
+    def _postpone(self, reason: str, now: float) -> float:
+        first, most = _LINK_RETRY[reason]
+        delay = min(most, max(first, self._backoff.get(reason, (0.0, 0.0))[0] * 2))
+        self._backoff[reason] = (delay, now + delay)
+        return delay
+
+    async def check(self, now: float) -> None:
+        """Build a new link if one is needed and it is time to."""
+        reason = self._reason()
+        if self.link is not None and self.link.connected:
+            self._backoff = {r: b for r, b in self._backoff.items() if r == reason}
+        if reason is None:
+            return
+        if reason == REFUSED and self._refused is not self.link:
+            self._refused = self.link  # just stopped: wait before the next series of attempts
+            delay = self._postpone(reason, now)
+            _LOGGER.warning("danfoss2mqtt: cloud-MQTT link refused, next try in %ds", delay)
+            return
+        if now < self._backoff.get(reason, (0.0, 0.0))[1]:
+            return
+        await self.open(now)
+
+    async def open(self, now: float) -> None:
+        """One attempt. The new link replaces a live one only if it knows more gateways and loses
+        none still in use: the keys come from a list a home may be missing from."""
+        self._postpone(self._reason() or NO_LINK, now)
+        current = self.link
+        try:
+            fresh = await self._build()
+            if fresh is None or not self._better(fresh):
+                return
+            # Same client id: the broker would drop one of the two.
+            await self.close()
+            self.link = fresh
+            starting = asyncio.get_running_loop().run_in_executor(None, fresh.start)
+            try:
+                await asyncio.shield(starting)
+            except asyncio.CancelledError:
+                # Let the start finish, so that ``close`` really stops what it opened.
+                await asyncio.wait({starting})
+                raise
+        except Exception as err:  # noqa: BLE001 - a listener failure must never break the poll loop
+            _LOGGER.warning("danfoss2mqtt: cloud-MQTT link setup failed: %s", type(err).__name__)
+            if self.link is not None and self.link is not current:
+                await self.close()
+            return
+        self._attach(fresh)
+        _LOGGER.info("danfoss2mqtt: cloud-MQTT link started (%d gateway(s))", len(fresh.gateways))
+
+    def _better(self, fresh: CloudMqttLink) -> bool:
+        if self.link is None or self.link.state == STATE_REFUSED:
+            return True
+        needed = self._gateways()
+        now_known, then_known = (needed & set(li.gateways) for li in (self.link, fresh))
+        return now_known < then_known
+
+    async def close(self) -> None:
+        link, self.link = self.link, None
+        if link is None:
+            return
+        self._attach(None)
+        with contextlib.suppress(Exception):
+            await asyncio.get_running_loop().run_in_executor(None, link.stop)
 
 
 async def async_run_bridge(
@@ -1421,6 +1781,8 @@ async def async_run_bridge(
     refresh_event = asyncio.Event()
     stop = stop_event or asyncio.Event()
     pending_writes: set[asyncio.Task[None]] = set()
+    read_backs: dict[str, asyncio.Task[None]] = {}
+    commanded: dict[str, list[tuple[float, float]]] = {}
     relay_links = RelayLinks()
     relay_write_lock = asyncio.Lock()
     device_rooms = DeviceRooms()
@@ -1450,6 +1812,28 @@ async def async_run_bridge(
         async with relay_write_lock:
             if await write_relay_link(client, daemon, relay_links, dev, raw):
                 daemon.publish_relays(relay_links.snapshot())
+
+    def _follow_setpoint(group_id: str, head_id: str, dps: dict[str, int]) -> None:
+        # The room's previous follow-up would look for a value no longer asked.
+        previous = read_backs.pop(group_id, None)
+        if previous is not None:
+            previous.cancel()
+        # What the late list may still return: the commands of the last minutes on this room.
+        now = time.monotonic()
+        recent = [(t, at) for t, at in commanded.get(group_id, []) if now - at <= PUSHED_DP_TTL_S]
+        earlier = tuple(t for t, _ in recent)
+        commanded[group_id] = [*recent, (max(dps.values()) / 10, now)]
+        heads = [head_id, *(m for m in daemon.room_members(group_id) if m != head_id)]
+        task = asyncio.create_task(read_back_setpoint(client, daemon, heads, dps, earlier))
+        read_backs[group_id] = task
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            if read_backs.get(group_id) is finished:
+                del read_backs[group_id]
+            if not finished.cancelled() and finished.exception() is not None:
+                _LOGGER.warning("danfoss2mqtt: setpoint read-back stopped unexpectedly")
+
+        task.add_done_callback(_done)
 
     async def _apply_set(dev: DanfossDevice, payload: dict[str, Any]) -> None:
         if dev.is_sensor:
@@ -1501,6 +1885,7 @@ async def async_run_bridge(
                         dev.id,
                     )
                     applied = True
+                    _follow_setpoint(str(group_id), dev.id, dps)
                 except (CloudError, ValueError) as err:
                     _LOGGER.warning("danfoss2mqtt: setpoint write refused for %s: %s", dev.id, err)
 
@@ -1627,7 +2012,14 @@ async def async_run_bridge(
         on_bridge_request=_on_bridge_request,
     )
     daemon.poll_interval = config.poll_interval  # read.cadence_s of the descriptor's loops
-    daemon.start()
+    daemon.stale_after_s = stale_after(config.poll_interval)
+    # ``online`` waits for the first read: with the cloud down at start, the states retained on the
+    # broker are those of the previous run.
+    daemon.start(announce=False)
+    announced = False
+    memory = FleetMemory()
+    last_holidays: dict[str, Any] = {}
+    health = ReadHealth(stale_after_s=daemon.stale_after_s, started=time.monotonic())
 
     daemon.head_settings_gate = HeadSettingsGate(
         enabled=config.head_settings_writes,
@@ -1665,27 +2057,48 @@ async def async_run_bridge(
             if config.sensor_rooms_trial_sensor
             else "every sensor",
         )
-    cloud_link: CloudMqttLink | None = None
+    keeper: CloudLinkKeeper | None = None
+    keeper_task: asyncio.Task[None] | None = None
+
+    def _push_payload() -> dict[str, Any]:
+        at = daemon.last_push_at
+        return {
+            "state": keeper.state if keeper is not None else "off",
+            "last_message": int(at) if at is not None else None,
+        }
+
+    def _publish_health() -> None:
+        daemon.publish_cloud_health(health.payload(time.monotonic(), _push_payload()))
+
     if config.cloud_mqtt_listen or config.head_settings_writes:
-        # The same link feeds the DP 199 overlay; it publishes only when head setting writes are
-        # open (isolated heads), and stays listen-only otherwise.
+        # The same link feeds the overlay; it publishes only when head setting writes are open
+        # (isolated heads), and stays listen-only otherwise.
         publishing = config.head_settings_writes
-        try:
-            cloud_link = await build_cloud_mqtt_listener(
-                config, client, daemon, listen_only=not publishing
-            )
-            if cloud_link is not None:
-                await loop.run_in_executor(None, cloud_link.start)
-                if publishing:
-                    daemon.write_link = cloud_link
-                _LOGGER.info(
-                    "danfoss2mqtt: cloud-MQTT link started (%s, %d gateway(s))",
-                    "publishing for head settings" if publishing else "listen-only",
-                    len(cloud_link.gateways),
-                )
-        except Exception:  # noqa: BLE001 - a listener failure must never break the poll loop
-            _LOGGER.exception("danfoss2mqtt: cloud-MQTT link setup failed")
-            cloud_link = None
+
+        def _attach(link: CloudMqttLink | None) -> None:
+            daemon.write_link = link if publishing else None
+
+        keeper = CloudLinkKeeper(
+            lambda: build_cloud_mqtt_listener(config, client, daemon, listen_only=not publishing),
+            _attach,
+            lambda: {d.mesh_id for d in fleet if d.mesh_id and (d.is_head or d.is_sensor)},
+        )
+
+        async def _keep_link(keeper: CloudLinkKeeper) -> None:
+            shown = keeper.state
+            while True:
+                await asyncio.sleep(LINK_CHECK_S)
+                try:
+                    if health.last_ok is None:
+                        continue  # the cloud does not answer: no login attempt beside the poll's
+                    await keeper.check(time.monotonic())
+                    if keeper.state != shown:
+                        _publish_health()
+                        shown = keeper.state
+                except Exception as err:  # noqa: BLE001 - the watch must outlive one bad round
+                    _LOGGER.warning(
+                        "danfoss2mqtt: cloud-MQTT link check failed: %s", type(err).__name__
+                    )
 
     audit_task: asyncio.Task[None] | None = None
     if config.head_schedule_audit:
@@ -1732,35 +2145,72 @@ async def async_run_bridge(
 
     saved: tuple[str | None, str | None] | None = None
     try:
+        if keeper is not None:
+            await keeper.open(time.monotonic())
+            keeper_task = asyncio.create_task(_keep_link(keeper))
         while not stop.is_set():
             try:
-                devices = await client.async_list_devices()
+                listed = await client.async_list_devices()
+                complete = getattr(client, "device_list_complete", True) is not False
+                if not complete and (
+                    not listed or (not announced and health.failures < START_RETRIES)
+                ):
+                    raise CloudError("incomplete device list")
+                devices, homes, kept = memory.merge(
+                    listed,
+                    complete=complete,
+                    device_home=_dict_or_none(getattr(client, "device_home", None)),
+                )
+                if kept:
+                    _LOGGER.warning(
+                        "danfoss2mqtt: incomplete device list, %d device(s) kept as last read",
+                        len(kept),
+                    )
                 fleet[:] = devices
                 rooms = await _build_rooms(client, devices)
                 head_sensors: dict[str, str] | None = None
-                dev_room_map = await device_rooms.read(client)
+                kept_homes = {homes[i] for i in kept if i in homes}
+                dev_room_map = await device_rooms.read(client, kept_homes)
                 if rooms is not None:
                     rooms = device_rooms.attach(rooms, devices, dev_room_map)
                     head_sensors = isolated_head_sensors(rooms, devices, dev_room_map)
                 sensor_payload = await sensor_rooms.read(client, devices, dev_room_map)
                 if sensor_payload is not None:
-                    daemon.publish_sensor_rooms(sensor_payload)
+                    daemon.publish_sensor_rooms(sensor_payload, kept=kept)
                 holidays = await _build_holidays(client)
+                if holidays is not None:
+                    holidays = {
+                        **{g: h for g, h in last_holidays.items() if g in kept_homes},
+                        **holidays,
+                    }
+                    last_holidays = holidays
                 relays = await relay_links.read(client, devices)
-                raw_home = getattr(client, "device_home", None)
-                dev_home = raw_home if isinstance(raw_home, dict) else None
                 daemon.publish_fleet(
                     devices,
                     rooms=rooms,
                     holidays=holidays,
-                    device_home=dev_home,
+                    device_home=homes,
                     relays=relays,
                     head_sensors=head_sensors,
                     device_rooms=dev_room_map,
+                    kept=kept,
                 )
                 daemon.publish_gateways(devices)
+                health.succeeded(
+                    now=time.monotonic(), at=time.time(), kept=len(kept), complete=complete
+                )
+                if not announced:
+                    daemon.announce_online()
+                    announced = True
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("danfoss2mqtt: poll cycle failed")
+                health.failed()
+                with contextlib.suppress(Exception):
+                    daemon.refresh_freshness()
+            try:
+                _publish_health()
+            except Exception as err:  # noqa: BLE001 - never ends the bridge
+                _LOGGER.warning("danfoss2mqtt: bridge/cloud not published: %s", type(err).__name__)
 
             if own_client:
                 saved = _persist_session(config, client, saved)
@@ -1786,9 +2236,14 @@ async def async_run_bridge(
             audit_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await audit_task
-        if cloud_link is not None:
-            with contextlib.suppress(Exception):
-                await loop.run_in_executor(None, cloud_link.stop)
+        for follow_up in list(read_backs.values()):
+            follow_up.cancel()
+        if keeper_task is not None:
+            keeper_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await keeper_task
+        if keeper is not None:
+            await keeper.close()
         daemon.stop()
         if own_client:
             await client.async_close()
@@ -1966,6 +2421,10 @@ def load_bridge_config(
             )
         ),
     )
+
+
+def _dict_or_none(value: Any) -> dict[str, str] | None:
+    return value if isinstance(value, dict) else None
 
 
 def _truthy(value: Any) -> bool:

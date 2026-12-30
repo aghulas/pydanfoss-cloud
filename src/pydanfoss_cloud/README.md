@@ -62,6 +62,23 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Unreleased (0.23.0)** — `bridge_health` (new), `bridge_daemon`, `cloud_dp199`: the bridge when its
+  reads go wrong or come late. The number of polls does not change.
+  - Cloud outage: a device neither read nor heard for 30 minutes (`STALE_AFTER_S`, three polls if
+    longer) is published `offline`; a head that still reports on cloud MQTT stays `online`.
+    `bridge/state` says `online` only after a first read. New retained topic `bridge/cloud`: state of
+    the reads and of the push link, times and counts, no identifier.
+  - Incomplete device list: the devices of a home that gave no list are kept as last read, with their
+    rooms and links, instead of leaving `bridge/devices`. A home that lists nothing loses its devices
+    after three reads.
+  - Cloud-MQTT link: tried again, further and further apart, when it could not be opened at start,
+    was refused, or does not know a head's gateway. It used to be given up until a restart.
+  - Setpoint command: the heads of the room are read again one by one (per-device route, at 10, 60, 120
+    and 180 s, until they show it). Only a value read back is published.
+  - Pushed mode (DP 2) and active setpoint (DP 171) are used, with the 15-minute limit of the other
+    pushed values. `bridge/rooms` follows the heads' pushed state instead of the list alone.
+  - `bridge/state` is sent again after a broker reconnection.
+  Synthetic tests and simulations only: not run on a live installation yet.
 - **0.22.1** — `cloud_dp199` / `bridge_daemon`: the values read from a pushed raw frame (DP 199)
   no longer hide the device list for good. The temperature, the setpoint and its bounds, the battery
   and the window detection of a device win over the list for 15 minutes (`PUSHED_DP_TTL_S`); then a
