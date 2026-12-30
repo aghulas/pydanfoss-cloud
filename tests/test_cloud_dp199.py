@@ -7,10 +7,20 @@ hardware, and carry no real device identifier. Battery/temperature values are pl
 from __future__ import annotations
 
 import base64
+import sys
+import threading
+from dataclasses import replace
+
+import pytest
 
 from pydanfoss_cloud import cloud_dp199
 from pydanfoss_cloud.bridge_daemon import StandaloneDanfoss2MqttDaemon
-from pydanfoss_cloud.cloud_dp199 import HeadOverlay, decode_dp199
+from pydanfoss_cloud.cloud_dp199 import (
+    PUSHED_DP_TTL_S,
+    HeadOverlay,
+    decode_dp199,
+    decode_pushed_dps,
+)
 from pydanfoss_cloud.decode import DanfossDevice
 from pydanfoss_cloud.local import tunnel
 
@@ -399,3 +409,159 @@ def test_on_cloud_frame_ignores_frames_without_cid_or_dps() -> None:
     daemon.on_cloud_frame("gw", _Frame({"cid": "abcd", "dps": "nope"}))  # dps not a map
 
     assert len(transport.published) == before  # nothing republished
+
+
+# --- heating DPs pushed already decoded (3, 162, 170) -------------------------------------------
+
+
+def test_decode_pushed_dps_reads_the_three_heating_dps() -> None:
+    assert decode_pushed_dps({"3": "Heat", "162": True, "170": 82, "24": 195}) == {
+        "state": "Heat",
+        "heat_request": True,
+        "valve_opening": 82.0,
+    }
+    assert decode_pushed_dps({"3": "NoHeat", "162": False, "170": 0}) == {
+        "state": "NoHeat",
+        "heat_request": False,
+        "valve_opening": 0.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "dps",
+    [
+        {},
+        {"24": 195},
+        {"3": "Cooling"},
+        {"3": None},
+        {"3": ["Heat"]},
+        {"162": "true"},
+        {"162": 1},
+        {"170": True},
+        {"170": 101},
+        {"170": -1},
+        {"170": "82"},
+        {"170": float("nan")},
+    ],
+)
+def test_decode_pushed_dps_leaves_out_what_the_schema_does_not_know(dps: dict[str, object]) -> None:
+    assert decode_pushed_dps(dps) == {}
+
+
+def _idle_head() -> DanfossDevice:
+    return replace(_head_with_node(), state="NoHeat", valve_opening=1.0, heat_request=False)
+
+
+def test_pushed_heating_wins_over_a_late_poll_then_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    transport = _RecordingTransport()
+    daemon = StandaloneDanfoss2MqttDaemon(transport)
+    daemon.publish_fleet([_idle_head()])
+    assert _last_state(transport, "Office")["running_state"] == "idle"
+
+    # The head starts heating: published at once, without waiting for the poll.
+    daemon.on_cloud_frame(
+        "gw", _Frame({"cid": "abcd", "dps": {"3": "Heat", "162": True, "170": 82}})
+    )
+    state = _last_state(transport, "Office")
+    assert (state["running_state"], state["pi_heating_demand"]) == ("heat", 82.0)
+    assert state["heat_required"] is True
+
+    # The list still returns the previous values: they do not overwrite the push.
+    clock[0] += PUSHED_DP_TTL_S
+    daemon.publish_fleet([_idle_head()])
+    assert _last_state(transport, "Office")["running_state"] == "heat"
+
+    # Past the delay the list wins again: a lost push cannot freeze the head.
+    clock[0] += 1
+    daemon.publish_fleet([_idle_head()])
+    state = _last_state(transport, "Office")
+    assert (state["running_state"], state["pi_heating_demand"]) == ("idle", 1.0)
+    assert state["heat_required"] is False
+
+
+def test_pushed_heating_dps_expire_one_by_one() -> None:
+    overlay = HeadOverlay()
+    overlay.merge_pushed({"state": "Heat", "valve_opening": 82.0}, now=0.0)
+    overlay.merge_pushed({"valve_opening": 60.0}, now=600.0)
+    overlay.expire_pushed(now=PUSHED_DP_TTL_S + 1)
+    dev = overlay.apply_to(_idle_head())
+    assert (dev.state, dev.valve_opening) == ("NoHeat", 60.0)
+
+
+def test_an_expired_push_does_not_come_back_with_the_next_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    transport = _RecordingTransport()
+    daemon = StandaloneDanfoss2MqttDaemon(transport)
+    daemon.publish_fleet([_idle_head()])
+    daemon.apply_cloud_push("abcd", {"3": "Heat", "162": True, "170": 82})
+    # A push between two polls keeps the last known values: nothing newer was read.
+    clock[0] += PUSHED_DP_TTL_S + 60
+    daemon.apply_cloud_push("abcd", {"170": 5})
+    state = _last_state(transport, "Office")
+    assert (state["running_state"], state["pi_heating_demand"]) == ("heat", 5.0)
+    # The next poll replaces what is too old, and a later push does not bring it back.
+    daemon.publish_fleet([_idle_head()])
+    daemon.apply_cloud_push("abcd", {"170": 4})
+    state = _last_state(transport, "Office")
+    assert (state["running_state"], state["pi_heating_demand"]) == ("idle", 4.0)
+    assert state["heat_required"] is False
+
+
+def test_pushes_during_the_fleet_publish_are_neither_lost_nor_fatal() -> None:
+    """The push arrives on the MQTT thread while the poll publishes from the event loop."""
+    transport = _RecordingTransport()
+    daemon = StandaloneDanfoss2MqttDaemon(transport)
+    daemon.publish_fleet([_idle_head()])
+    lost: list[int] = []
+    errors: list[BaseException] = []
+
+    def push() -> None:
+        try:
+            for i in range(300):
+                daemon._cloud_overlay.clear()  # each push then adds its fields for the first time
+                if daemon.apply_cloud_push("abcd", {"3": "Heat", "170": i % 100}) is None:
+                    lost.append(i)
+        except BaseException as err:  # noqa: BLE001 - reported by the assert below
+            errors.append(err)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        thread = threading.Thread(target=push)
+        thread.start()
+        while thread.is_alive():
+            daemon.publish_fleet([_idle_head()])
+        thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert (errors, lost) == ([], [])
+
+
+def test_one_report_with_a_frame_and_a_heating_dp_is_published_once() -> None:
+    transport = _RecordingTransport()
+    daemon = StandaloneDanfoss2MqttDaemon(transport)
+    daemon.publish_fleet([_idle_head()])
+    before = len([t for t, _, _ in transport.published if t == "danfoss2mqtt/Office"])
+    frame = b64(read_response_frame([(0x0012, 0, 0x29, 2250)]))
+    daemon.apply_cloud_push("abcd", {"199": frame, "170": 40})
+    state = _last_state(transport, "Office")
+    assert (state["occupied_heating_setpoint"], state["pi_heating_demand"]) == (22.5, 40.0)
+    after = len([t for t, _, _ in transport.published if t == "danfoss2mqtt/Office"])
+    assert after == before + 1
+
+
+def test_heating_dps_are_ignored_for_a_device_that_is_not_a_head() -> None:
+    transport = _RecordingTransport()
+    daemon = StandaloneDanfoss2MqttDaemon(transport)
+    sensor = DanfossDevice(id="s1", name="Probe", category="sensor", node_id="beef", online=True)
+    daemon.publish_fleet([sensor])
+    before = len(transport.published)
+    assert daemon.apply_cloud_push("beef", {"3": "Heat", "170": 5}) is None
+    assert len(transport.published) == before

@@ -35,7 +35,7 @@ from .client import (
     ScheduleValidationError,
     UnknownTargetError,
 )
-from .cloud_dp199 import HeadOverlay, decode_dp199
+from .cloud_dp199 import HeadOverlay, decode_dp199, decode_pushed_dps
 from .const import (
     MODE_GROUP_SETPOINT_DP,
     SETPOINT_MAX,
@@ -340,9 +340,14 @@ class StandaloneDanfoss2MqttDaemon:
         self._friendly_of: dict[str, str] = {}
         self._by_node: dict[str, DanfossDevice] = {}
         self._local_attrs: dict[str, dict[str, Any]] = {}
-        # Cloud-MQTT DP 199 overlay, keyed by dev.id. Opportunistic reads decoded from the push
+        # Cloud-MQTT overlay, keyed by dev.id. Opportunistic reads decoded from the push
         # (``cloud_dp199``), layered on top of the HTTP poll baseline and the local-tunnel attrs.
         self._cloud_overlay: dict[str, HeadOverlay] = {}
+        # Last device given to ``publish_device``, WITHOUT the overlay: the base a push is laid on,
+        # so that an overlay value forgotten since does not come back through the base.
+        self._bare: dict[str, DanfossDevice] = {}
+        # Pushes arrive on the cloud-MQTT thread while the poll publishes from the event loop.
+        self._publish_lock = threading.RLock()
         # Head settings: closed by default (``head_settings``). ``write_link`` is the publishing
         # cloud-MQTT link (None when there is none: isolated heads then accept no setting), and
         # ``_grouped`` the heads that belong to a room, from the last ``bridge/rooms`` build.
@@ -504,6 +509,34 @@ class StandaloneDanfoss2MqttDaemon:
         ``device_rooms`` maps a device to its Tuya room id (``DeviceRooms``), published as
         ``danfoss.room_id`` on each head's entry (read only; ``None`` or ``{}`` keeps the last map).
         """
+        with self._publish_lock:
+            self._publish_fleet(
+                devices,
+                rooms=rooms,
+                local_attrs=local_attrs,
+                holidays=holidays,
+                device_home=device_home,
+                relays=relays,
+                head_sensors=head_sensors,
+                device_rooms=device_rooms,
+            )
+
+    def _publish_fleet(
+        self,
+        devices: list[DanfossDevice],
+        *,
+        rooms: list[RoomState] | None,
+        local_attrs: dict[str, dict[str, Any]] | None,
+        holidays: dict[str, Any] | None,
+        device_home: dict[str, str] | None,
+        relays: dict[str, list[dict[str, Any]]] | None,
+        head_sensors: dict[str, str] | None,
+        device_rooms: dict[str, str] | None,
+    ) -> None:
+        now = time.monotonic()
+        for overlay in self._cloud_overlay.values():
+            overlay.expire_pushed(now=now)
+        self._bare = {d.id: d for d in devices}
         self._devices = {d.id: d for d in devices}
         if local_attrs is not None:
             self._local_attrs = dict(local_attrs)
@@ -638,11 +671,17 @@ class StandaloneDanfoss2MqttDaemon:
     def publish_device(self, dev: DanfossDevice) -> None:
         """Publish availability and state for a single ``DanfossDevice``.
 
-        The cloud-MQTT DP 199 overlay (``apply_cloud_push``) is layered here, over the polled
-        baseline: its device fields win over the poll, and its decoded attrs are merged with the
-        local-tunnel attrs (tunnel wins on a key present in both — the on-demand reader is
-        authoritative). Nothing is layered for a head with no push yet.
+        The cloud-MQTT overlay (``apply_cloud_push``) is layered here, over the polled baseline:
+        its device fields win over the poll (the pushed heating DPs for a limited time only), and
+        its decoded attrs are merged with the local-tunnel attrs (tunnel wins on a key
+        present in both — the on-demand reader is authoritative). Nothing is layered for a head with
+        no push yet.
         """
+        with self._publish_lock:
+            self._publish_device(dev)
+
+    def _publish_device(self, dev: DanfossDevice) -> None:
+        self._bare[dev.id] = dev
         overlay = self._cloud_overlay.get(dev.id)
         if overlay is not None:
             dev = overlay.apply_to(dev)
@@ -697,36 +736,41 @@ class StandaloneDanfoss2MqttDaemon:
         return {**overlay.local_attrs, **(tunnel_attrs or {})}
 
     def apply_cloud_push(self, cid: str, dps: dict[str, Any]) -> DanfossDevice | None:
-        """Decode a cloud-MQTT DP 199 push for head ``cid`` and overlay its decoded, dated values.
+        """Overlay one cloud-MQTT report of head ``cid`` onto its read state, and republish it.
 
         ``cid`` is the head's Zigbee node id (``DanfossDevice.node_id``); ``dps`` the report's DP
-        map. A no-op (returns ``None``) unless ``dps`` carries a ``"199"`` that decodes to at least
-        one surfaced attribute for a head this bridge knows. On success the head's read state is
-        overlaid and republished in the Z2M dialect, and the updated device is returned. The
-        HTTP-poll and local-tunnel paths are untouched: this only fills the overlay when a push
-        arrives (the push is opportunistic — DP 199 carries an attribute only when something reads
-        it on the LAN).
+        map. Two things are read from it: the raw Zigbee frame (DP ``"199"``, ``decode_dp199``) and
+        the heating DPs the gateway already decoded (3, 162, 170: ``decode_pushed_dps``), which the
+        device list returns minutes late. A no-op (returns ``None``) when the report carries
+        neither, or for a device that is not a known head. On success the head is republished in the
+        Z2M dialect and the updated device is returned. The HTTP-poll and local-tunnel paths are
+        untouched: this only fills the overlay when a push arrives.
         """
-        if not cid:
+        if not cid or not isinstance(dps, dict):
             return None
-        raw = dps.get("199") if isinstance(dps, dict) else None
-        if raw is None:
+        raw = dps.get("199")
+        decoded = decode_dp199(raw) if raw is not None else None
+        pushed = decode_pushed_dps(dps)
+        if decoded is None and not pushed:
             return None
-        dev = self._by_node.get(cid)
-        if dev is None:
-            _LOGGER.debug("danfoss2mqtt: DP 199 push for unknown head %s - ignored", cid)
-            return None
-        decoded = decode_dp199(raw)
-        if decoded is None:
-            return None
-        overlay = self._cloud_overlay.setdefault(dev.id, HeadOverlay())
-        if not overlay.merge(decoded, now=time.time()):
-            return None
-        self.publish_device(dev)
-        return overlay.apply_to(dev)
+        with self._publish_lock:
+            dev = self._by_node.get(cid)
+            if dev is None:
+                _LOGGER.debug("danfoss2mqtt: push for unknown head %s - ignored", cid)
+                return None
+            if not dev.is_head:
+                pushed = {}
+            overlay = self._cloud_overlay.setdefault(dev.id, HeadOverlay())
+            surfaced = decoded is not None and overlay.merge(decoded, now=time.time())
+            surfaced = overlay.merge_pushed(pushed, now=time.monotonic()) or surfaced
+            if not surfaced:
+                return None
+            bare = self._bare.get(dev.id, dev)
+            self._publish_device(bare)
+            return overlay.apply_to(bare)
 
     def on_cloud_frame(self, gateway_id: str, frame: Any) -> None:
-        """Route a decoded cloud-MQTT inbound frame to the DP 199 overlay (``apply_cloud_push``).
+        """Route a decoded cloud-MQTT inbound frame to the overlay (``apply_cloud_push``).
 
         Matches the ``mqtt_client.CloudMqttLink.on_frame`` signature, so a live listen-only link
         feeds the overlay with no glue at the call site: ``link.on_frame = daemon.on_cloud_frame``.
@@ -1960,7 +2004,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="cloud_mqtt_listen",
         action="store_true",
         default=None,
-        help="Open a listen-only Tuya cloud-MQTT link so DP 199 pushes feed the read-state overlay",
+        help="Open a listen-only Tuya cloud-MQTT link so the heads' pushes feed their read state",
     )
     parser.add_argument(
         "--head-settings-writes",

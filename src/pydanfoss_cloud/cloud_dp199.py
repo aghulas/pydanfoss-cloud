@@ -20,12 +20,17 @@ Honesty rules (``docs/mqtt-routing-target.md`` §4):
 - No optimistic state: the overlay fills a read value only when a push actually carried it, and a
   push is opportunistic (DP 199 carries an attribute only when something reads it on the LAN), so
   this SUPPLEMENTS the tunnel/HTTP reads, it does not replace them.
+
+Beside the raw frame, a head also pushes some of its DPs already decoded. Three of them follow its
+heating and are read here too (:func:`decode_pushed_dps`): the heating state (DP 3), the heat demand
+(DP 162) and the valve opening (DP 170). The device list returns them minutes late.
 """
 
 from __future__ import annotations
 
 import base64
 import dataclasses
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -177,6 +182,38 @@ _LOCAL_ATTR = {
 }
 
 
+# How long a pushed heating DP wins over the device list. The list lags by minutes after a change,
+# so a poll made just after the push still returns the previous value. Past this delay the list wins
+# again: were a later push lost (link down), the head would otherwise show an old value for good.
+PUSHED_DP_TTL_S = 900.0
+
+_WORK_STATES = ("Heat", "NoHeat")
+
+
+def decode_pushed_dps(dps: dict[str, Any]) -> dict[str, Any]:
+    """The heating DPs of a HEAD's report as ``DanfossDevice`` fields (``{}`` when it has none).
+
+    DP 3 ``work_state`` -> ``state``, DP 162 ``heat_supply_request`` -> ``heat_request``, DP 170
+    ``pi_heating_demand`` -> ``valve_opening`` (%). A value outside the official schema (an unknown
+    enum, a number out of 0-100) is left out: the polled value then stands. Only for a head: the
+    same DP numbers mean something else on a sensor or a relay.
+    """
+    out: dict[str, Any] = {}
+    if dps.get("3") in _WORK_STATES:
+        out["state"] = dps["3"]
+    if isinstance(dps.get("162"), bool):
+        out["heat_request"] = dps["162"]
+    valve = dps.get("170")
+    if (
+        isinstance(valve, (int, float))
+        and not isinstance(valve, bool)
+        and math.isfinite(valve)
+        and 0 <= valve <= 100
+    ):
+        out["valve_opening"] = float(valve)
+    return out
+
+
 @dataclass
 class HeadOverlay:
     """Per-head accumulation of the latest DP 199 pushes, dated.
@@ -186,6 +223,9 @@ class HeadOverlay:
     named set for diagnostics; ``raw`` the unknowns; and ``updated`` the epoch of the last push
     merged. A push only overwrites the keys it actually carried (no optimistic state): quiet
     attributes keep their previous pushed value.
+
+    ``pushed`` holds the heating DPs (``decode_pushed_dps``), each with the time of its push on a
+    monotonic clock: they win over the poll for ``PUSHED_DP_TTL_S`` only (``expire_pushed``).
     """
 
     device_fields: dict[str, Any] = field(default_factory=dict)
@@ -193,6 +233,13 @@ class HeadOverlay:
     attributes: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, int | None] = field(default_factory=dict)
     updated: float = 0.0
+    pushed: dict[str, tuple[Any, float]] = field(default_factory=dict)
+
+    def merge_pushed(self, fields: dict[str, Any], *, now: float) -> bool:
+        """Keep the heating DPs of one report, dated ``now`` (monotonic). True if it had any."""
+        for name, value in fields.items():
+            self.pushed[name] = (value, now)
+        return bool(fields)
 
     def merge(self, decoded: Dp199Decode, *, now: float) -> bool:
         """Merge one decoded frame. Returns True if it carried any surfaced value (so the caller
@@ -223,11 +270,24 @@ class HeadOverlay:
             self.updated = now
         return changed
 
+    def expire_pushed(self, *, now: float) -> None:
+        """Forget the heating DPs pushed more than ``PUSHED_DP_TTL_S`` before ``now``.
+
+        To call when a new poll arrives, and only then: until something newer is read, the pushed
+        value is still the last one known.
+        """
+        self.pushed = {
+            name: (value, at)
+            for name, (value, at) in self.pushed.items()
+            if now - at <= PUSHED_DP_TTL_S
+        }
+
     def apply_to(self, dev: DanfossDevice) -> DanfossDevice:
         """A copy of ``dev`` with the overlay's device fields set (never mutates ``dev``)."""
-        if not self.device_fields:
+        fields = {**self.device_fields, **{name: value for name, (value, _) in self.pushed.items()}}
+        if not fields:
             return dev
-        return dataclasses.replace(dev, **self.device_fields)
+        return dataclasses.replace(dev, **fields)
 
 
 __all__ = [
@@ -238,5 +298,7 @@ __all__ = [
     "CMD_REPORT_ATTRIBUTES",
     "Dp199Decode",
     "HeadOverlay",
+    "PUSHED_DP_TTL_S",
     "decode_dp199",
+    "decode_pushed_dps",
 ]
