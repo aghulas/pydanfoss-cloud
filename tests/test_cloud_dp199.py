@@ -21,7 +21,7 @@ from pydanfoss_cloud.cloud_dp199 import (
     decode_dp199,
     decode_pushed_dps,
 )
-from pydanfoss_cloud.decode import DanfossDevice
+from pydanfoss_cloud.decode import DanfossDevice, decode_device
 from pydanfoss_cloud.local import tunnel
 
 # --- synthetic DP 199 frame builders ----------------------------------------------------------
@@ -514,6 +514,97 @@ def test_an_expired_push_does_not_come_back_with_the_next_one(
     assert state["heat_required"] is False
 
 
+def _polled(**dps: object) -> DanfossDevice:
+    """The head as the device list returns it, decoded from its DPs like a real poll."""
+    return decode_device(
+        {
+            "devId": "dev-1",
+            "name": "Office",
+            "category": "wk",
+            "nodeId": "abcd",
+            "isOnline": True,
+            "dps": {k.removeprefix("dp"): v for k, v in dps.items()},
+        }
+    )
+
+
+def test_pushed_temperature_and_setpoint_expire_when_the_list_differs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    transport = _RecordingTransport()
+    daemon = StandaloneDanfoss2MqttDaemon(transport)
+    late = _polled(dp24=180, dp171=1700, dp18=280, dp27=50, dp34=60)
+    daemon.publish_fleet([late])
+    frame = [(0x0000, 0, 0x29, 2057), (0x0012, 0, 0x29, 2100)]
+    daemon.apply_cloud_push("abcd", {"199": b64(read_response_frame(frame))})
+
+    def shown() -> tuple[object, object]:
+        state = _last_state(transport, "Office")
+        return state["local_temperature"], state["occupied_heating_setpoint"]
+
+    # The list is late: its older value does not come back during the limit.
+    clock[0] += PUSHED_DP_TTL_S
+    daemon.publish_fleet([late])
+    assert shown() == (20.57, 21.0)
+    # Same value in the list, rounded: nothing changes, whatever the age.
+    clock[0] += 10 * PUSHED_DP_TTL_S
+    daemon.publish_fleet([_polled(dp24=205, dp171=2100)])
+    assert shown() == (20.57, 21.0)
+    # The link is down, the list moves on: it wins.
+    daemon.publish_fleet([_polled(dp24=190, dp171=1700)])
+    assert shown() == (19.0, 17.0)
+    # A later push of the temperature alone does not bring the old setpoint back.
+    daemon.apply_cloud_push("abcd", {"199": b64(read_response_frame(frame[:1]))})
+    assert shown() == (20.57, 17.0)
+
+
+def test_an_old_pushed_value_is_kept_when_the_list_does_not_return_it() -> None:
+    overlay = HeadOverlay()
+    overlay.device_fields.update(setpoint=21.0, preheat=True, faults=[{"code": 1}])
+    overlay.read_at["setpoint"] = 0.0
+    # Without DP 171 the decoder falls back on another setting: not the active setpoint.
+    overlay.expire_pushed(now=1e6, polled=_polled(dp16=170, dp172=1))
+    assert overlay.device_fields == {"setpoint": 21.0, "preheat": True, "faults": [{"code": 1}]}
+    # A head missing from the list keeps everything too.
+    overlay.expire_pushed(now=1e6)
+    assert overlay.device_fields["setpoint"] == 21.0
+
+
+@pytest.mark.parametrize(
+    ("name", "kept", "same", "other"),
+    [
+        ("temperature", 11.89, {"dp24": 118}, {"dp24": 117}),
+        ("temperature", 11.86, {"dp24": 119}, {"dp24": 120}),
+        ("setpoint", 21.0, {"dp171": 2100}, {"dp171": 2050}),
+        ("min_setpoint", 5.0, {"dp27": 50}, {"dp27": 60}),
+        ("max_setpoint", 28.0, {"dp18": 280}, {"dp18": 210}),
+        ("battery", 63.5, {"dp34": 63}, {"dp34": 50}),
+        ("window_detection", True, {"dp116": True}, {"dp116": False}),
+    ],
+)
+def test_only_a_real_difference_replaces_an_old_pushed_value(
+    name: str, kept: object, same: dict[str, object], other: dict[str, object]
+) -> None:
+    overlay = HeadOverlay(device_fields={name: kept}, read_at={name: 0.0})
+    overlay.expire_pushed(now=PUSHED_DP_TTL_S, polled=_polled(**other))
+    assert overlay.device_fields == {name: kept}  # still within the limit
+    overlay.expire_pushed(now=PUSHED_DP_TTL_S + 1, polled=_polled(**same))
+    assert overlay.device_fields == {name: kept}
+    overlay.expire_pushed(now=PUSHED_DP_TTL_S + 1, polled=_polled(**other))
+    assert overlay.device_fields == {}
+
+
+def test_a_room_sensor_battery_expires_against_its_own_dp() -> None:
+    sensor = decode_device(
+        {"devId": "s-1", "name": "Sensor", "category": "wsdcg", "dps": {"1": 200, "4": 12}}
+    )
+    overlay = HeadOverlay(device_fields={"battery": 79.0}, read_at={"battery": 0.0})
+    overlay.expire_pushed(now=PUSHED_DP_TTL_S + 1, polled=sensor)
+    assert overlay.apply_to(sensor).battery == 12
+
+
 def test_pushes_during_the_fleet_publish_are_neither_lost_nor_fatal() -> None:
     """The push arrives on the MQTT thread while the poll publishes from the event loop."""
     transport = _RecordingTransport()
@@ -525,7 +616,8 @@ def test_pushes_during_the_fleet_publish_are_neither_lost_nor_fatal() -> None:
     def push() -> None:
         try:
             for i in range(300):
-                daemon._cloud_overlay.clear()  # each push then adds its fields for the first time
+                with daemon._publish_lock:
+                    daemon._cloud_overlay.clear()  # each push then adds its fields anew
                 if daemon.apply_cloud_push("abcd", {"3": "Heat", "170": i % 100}) is None:
                     lost.append(i)
         except BaseException as err:  # noqa: BLE001 - reported by the assert below

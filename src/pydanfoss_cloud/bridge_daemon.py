@@ -534,9 +534,9 @@ class StandaloneDanfoss2MqttDaemon:
         device_rooms: dict[str, str] | None,
     ) -> None:
         now = time.monotonic()
-        for overlay in self._cloud_overlay.values():
-            overlay.expire_pushed(now=now)
         self._bare = {d.id: d for d in devices}
+        for dev_id, overlay in self._cloud_overlay.items():
+            overlay.expire_pushed(now=now, polled=self._bare.get(dev_id))
         self._devices = {d.id: d for d in devices}
         if local_attrs is not None:
             self._local_attrs = dict(local_attrs)
@@ -672,10 +672,10 @@ class StandaloneDanfoss2MqttDaemon:
         """Publish availability and state for a single ``DanfossDevice``.
 
         The cloud-MQTT overlay (``apply_cloud_push``) is layered here, over the polled baseline:
-        its device fields win over the poll (the pushed heating DPs for a limited time only), and
-        its decoded attrs are merged with the local-tunnel attrs (tunnel wins on a key
-        present in both — the on-demand reader is authoritative). Nothing is layered for a head with
-        no push yet.
+        its device fields win over the poll (for a limited time only for those the device list also
+        returns, ``HeadOverlay.expire_pushed``), and its decoded attrs are merged with the
+        local-tunnel attrs (tunnel wins on a key present in both — the on-demand reader is
+        authoritative). Nothing is layered for a head with no push yet.
         """
         with self._publish_lock:
             self._publish_device(dev)
@@ -761,8 +761,9 @@ class StandaloneDanfoss2MqttDaemon:
             if not dev.is_head:
                 pushed = {}
             overlay = self._cloud_overlay.setdefault(dev.id, HeadOverlay())
-            surfaced = decoded is not None and overlay.merge(decoded, now=time.time())
-            surfaced = overlay.merge_pushed(pushed, now=time.monotonic()) or surfaced
+            at = time.monotonic()
+            surfaced = decoded is not None and overlay.merge(decoded, now=time.time(), at=at)
+            surfaced = overlay.merge_pushed(pushed, now=at) or surfaced
             if not surfaced:
                 return None
             bare = self._bare.get(dev.id, dev)
