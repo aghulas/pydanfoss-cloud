@@ -37,7 +37,13 @@ from .client import (
     ScheduleValidationError,
     UnknownTargetError,
 )
-from .cloud_dp199 import PUSHED_DP_TTL_S, HeadOverlay, decode_dp199, decode_pushed_dps
+from .cloud_dp199 import (
+    PUSHED_DP_TTL_S,
+    HeadOverlay,
+    decode_dp199,
+    decode_pushed_dps,
+    decode_pushed_sensor_dps,
+)
 from .const import (
     MODE_GROUP_SETPOINT_DP,
     SETPOINT_MAX,
@@ -919,10 +925,11 @@ class StandaloneDanfoss2MqttDaemon:
 
         ``cid`` is the head's Zigbee node id (``DanfossDevice.node_id``); ``dps`` the report's DP
         map. Two things are read from it: the raw Zigbee frame (DP ``"199"``, ``decode_dp199``) and
-        the mode, setpoint and heating DPs the gateway already decoded (2, 3, 162, 170, 171:
-        ``decode_pushed_dps``), which the device list returns minutes late. A no-op (returns
-        ``None``) when the report carries neither, or for a device that is not a known head. On
-        success the head is republished in the Z2M dialect and the updated device is returned. The
+        the DPs the gateway already decoded, which the device list returns minutes late: mode,
+        setpoint, heating and temperature of a head (2, 3, 162, 169, 170, 171:
+        ``decode_pushed_dps``), readings of a room sensor (1, 2, 4: ``decode_pushed_sensor_dps``).
+        A no-op (returns ``None``) when the report carries neither, or for an unknown device. On
+        success the device is republished in the Z2M dialect and returned updated. The
         HTTP-poll and local-tunnel paths are untouched: this only fills the overlay when a push
         arrives.
         """
@@ -931,15 +938,13 @@ class StandaloneDanfoss2MqttDaemon:
         raw = dps.get("199")
         decoded = decode_dp199(raw) if raw is not None else None
         pushed = decode_pushed_dps(dps)
-        if decoded is None and not pushed:
-            return None
         with self._publish_lock:
             dev = self._by_node.get(cid)
             if dev is None:
                 _LOGGER.debug("danfoss2mqtt: push for unknown head %s - ignored", cid)
                 return None
             if not dev.is_head:
-                pushed = {}
+                pushed = decode_pushed_sensor_dps(dps) if dev.is_sensor else {}
             overlay = self._cloud_overlay.setdefault(dev.id, HeadOverlay())
             at = time.monotonic()
             surfaced = decoded is not None and overlay.merge(decoded, now=time.time(), at=at)

@@ -21,9 +21,10 @@ Honesty rules (``docs/mqtt-routing-target.md`` §4):
   push is opportunistic (DP 199 carries an attribute only when something reads it on the LAN), so
   this SUPPLEMENTS the tunnel/HTTP reads, it does not replace them.
 
-Beside the raw frame, a head also pushes some of its DPs already decoded. Three of them follow its
-heating and are read here too (:func:`decode_pushed_dps`): the heating state (DP 3), the heat demand
-(DP 162) and the valve opening (DP 170). The device list returns them minutes late.
+Beside the raw frame, a head also pushes some of its DPs already decoded. Those that follow its
+heating are read here too (:func:`decode_pushed_dps`): the heating state (DP 3), the heat demand
+(DP 162), the valve opening (DP 170) and the measured temperature (DP 169). So are the readings of a
+room sensor (:func:`decode_pushed_sensor_dps`). The device list returns them minutes late.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .const import SETPOINT_MAX, SETPOINT_MIN
-from .decode import _MODE_ACTIVE_KEY, DanfossDevice, decode_fault
+from .decode import _MODE_ACTIVE_KEY, DanfossDevice, decode_fault, external_temperature_fed
 from .local import tunnel
 
 # ZCL clusters seen in DP 199 (docs/cloud-mqtt-interface.md §7).
@@ -169,11 +170,13 @@ _DEVICE_FIELD = {
     "max_setpoint": "max_setpoint",
     "battery": "battery",
     "window_detection": "window_detection",
+    "radiator_covered": "radiator_covered",
+    "external_room_sensor": "external_temperature",
+    "preheat_active": "preheating",
 }
 # Decoded attribute name -> the ``local_attrs`` key ``z2m_contract.encode_z2m_state`` already reads.
 _LOCAL_ATTR = {
     "setpoint_source": "setpoint_source",
-    "radiator_covered": "radiator_covered",
     "heat_available": "heat_available",
     "control_speed": "regulation_speed",
     "setpoint_offset": "setpoint_offset",
@@ -195,9 +198,16 @@ _POLLED_FIELD: dict[str, tuple[str, float]] = {
     "max_setpoint": ("18", 0.05),
     "battery": ("34", 1.0),
     "window_detection": ("116", 0.0),
+    "radiator_covered": ("159", 0.0),
+    "external_temperature": ("158", 0.0),
+    "preheating": ("123", 0.0),
+    "humidity": ("2", 0.1),  # room sensor only
 }
-# A room sensor returns the same two readings under other DP numbers.
+# A room sensor returns these readings under other DP numbers.
 _SENSOR_DP = {"temperature": "1", "battery": "4"}
+# Readings a report carries in clear that follow the rule of the raw frame, not that of the heating
+# DPs: kept past the delay as long as the list only rounds them.
+_MEASURED = frozenset({"temperature", "humidity", "battery"})
 
 # How long a pushed value wins over the device list. The list lags by minutes after a change,
 # so a poll made just after the push still returns the previous value. Past this delay the list wins
@@ -209,12 +219,35 @@ _WORK_STATES = ("Heat", "NoHeat")
 _MODES = frozenset(_MODE_ACTIVE_KEY)
 
 
+def _reading(value: Any, low: float, high: float, scale: float) -> float | None:
+    """``value / scale`` if it is a number within ``low``..``high`` (raw), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return value / scale if low <= value <= high else None
+
+
+def decode_pushed_sensor_dps(dps: dict[str, Any]) -> dict[str, Any]:
+    """The readings of a ROOM SENSOR's report as ``DanfossDevice`` fields (``{}`` if none).
+
+    DP 1 temperature and DP 2 humidity (both in tenths), DP 4 battery (%). Only for a room sensor.
+    """
+    readings = {
+        "temperature": _reading(dps.get("1"), -500, 1000, 10),
+        "humidity": _reading(dps.get("2"), 0, 1000, 10),
+        "battery": _reading(dps.get("4"), 0, 100, 1),
+    }
+    return {name: value for name, value in readings.items() if value is not None}
+
+
 def decode_pushed_dps(dps: dict[str, Any]) -> dict[str, Any]:
-    """The mode and heating DPs of a HEAD's report as ``DanfossDevice`` fields (``{}`` if none).
+    """The mode, heating and temperature DPs of a HEAD's report as ``DanfossDevice`` fields.
 
     DP 2 ``mode`` -> ``mode``, DP 3 ``work_state`` -> ``state``, DP 162 ``heat_supply_request`` ->
     ``heat_request``, DP 170 ``pi_heating_demand`` -> ``valve_opening`` (%), DP 171 -> ``setpoint``
-    (the active one, hundredths of °C: a head reports it with its mode when its schedule moves on).
+    (the active one, hundredths of °C: a head reports it with its mode when its schedule moves on),
+    DP 169 ``local_temperature`` -> ``temperature`` (hundredths of °C; DP 24 is the same reading in
+    tenths and never comes without it), DP 158 -> ``external_temperature`` and DP 123 ->
+    ``preheating``, which only qualify a ``Heat`` (``DanfossDevice.heating``).
     A value outside the official schema (an unknown enum, a number out of 0-100) is left out: the
     polled value then stands. Only for a head: the same DP numbers mean something else on a sensor
     or a relay.
@@ -243,6 +276,13 @@ def decode_pushed_dps(dps: dict[str, Any]) -> dict[str, Any]:
         and SETPOINT_MIN <= setpoint / 100 <= SETPOINT_MAX
     ):
         out["setpoint"] = setpoint / 100
+    if (external := external_temperature_fed(dps.get("158"))) is not None:
+        out["external_temperature"] = external
+    if isinstance(dps.get("123"), bool):
+        out["preheating"] = dps["123"]
+    temperature = _reading(dps.get("169"), -5000, 10000, 100)
+    if temperature is not None:
+        out["temperature"] = temperature
     return out
 
 
@@ -287,9 +327,13 @@ class HeadOverlay:
     superseded: dict[str, list[Any]] = field(default_factory=dict)
 
     def merge_pushed(self, fields: dict[str, Any], *, now: float) -> bool:
-        """Keep the heating DPs of one report, dated ``now`` (monotonic). True if it had any."""
+        """Keep the DPs of one report, dated ``now`` (monotonic). True if it had any."""
         for name, value in fields.items():
             self._put(name, value, now)
+            if name in _MEASURED:
+                del self.pushed[name]
+                self.device_fields[name] = value
+                self.read_at[name] = now
         return bool(fields)
 
     def _put(self, name: str, value: Any, now: float) -> None:
@@ -339,6 +383,10 @@ class HeadOverlay:
             self.attributes[name] = value
             if name in _DEVICE_FIELD:
                 key = _DEVICE_FIELD[name]
+                if key == "external_temperature":
+                    value = external_temperature_fed(value)
+                elif key == "preheating":
+                    value = bool(value)
                 self.device_fields[key] = value
                 self.pushed.pop(key, None)  # older, whether pushed or read back after a command
                 self.superseded.pop(key, None)
@@ -429,4 +477,5 @@ __all__ = [
     "PUSHED_DP_TTL_S",
     "decode_dp199",
     "decode_pushed_dps",
+    "decode_pushed_sensor_dps",
 ]
