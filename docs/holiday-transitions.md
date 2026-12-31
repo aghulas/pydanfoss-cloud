@@ -41,8 +41,10 @@ Until every head is read back, the room carries `transition` in `<base>/bridge/r
   `mode_change_keeps_schedule` on; and a setpoint asked for a room on its schedule is given to a
   head that comes back later even if the schedule has changed since. That head follows its
   schedule again at the next change.
-- **A room set to another mode during the holiday** (`manual`, `pause`, `schedule`) keeps it when
-  the holiday ends or is cancelled, and every head owes that mode from the request on. A `set-setpoint` alone does not count: the room is still on
+- **A room set to another mode during the holiday** (`manual`, `pause`, `schedule`) keeps it until
+  the holiday ends or is cancelled, and every head owes that mode from the request on. Then the room
+  goes back to its schedule, whatever its mode, unless another holiday is still running on it. To
+  keep it in `manual` or `pause`, ask again after the end. A `set-setpoint` alone does not count: the room is still on
   holiday, and goes back to its schedule at the end.
 - **Overlapping holidays**: leaving one puts the room on the other running one, even if a request had
   taken the room out of that other one before.

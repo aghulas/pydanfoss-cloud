@@ -2776,19 +2776,21 @@ class RoomCoordinator:
     def _leave_holiday_locked(self, room_id: str, hol: CoordinatorHoliday, wall: datetime) -> None:
         """Take ``room_id`` out of ``hol``: to another running holiday, else its schedule.
 
-        A room set by hand meanwhile (no longer in ``holiday`` mode) is left as it is: its heads
-        already owe what was asked (:meth:`_change_mode_locked`).
+        A room set to manual or pause meanwhile goes back to its schedule too: left there, it could
+        still be cold at the reopening. One already back on its schedule by a request is left as it
+        is: its heads already owe it (:meth:`_change_mode_locked`).
         """
         try:
             room = self._store.get(room_id)
         except RoomStoreError:
             return
-        if room.desired.get("mode") != "holiday":
-            return
+        mode = room.desired.get("mode")
         other = self._other_running_holiday(room_id, hol.holiday_id, wall)
         if other is not None:
-            if not self._held_at(room, other.temperature):
+            if mode == "holiday" and not self._held_at(room, other.temperature):
                 self._enter_holiday_locked(room, other.temperature, wall)
+            return
+        if mode == "schedule":
             return
         held = room.desired.get("setpoint")
         desired = {**room.desired, "mode": "schedule"}
@@ -2846,8 +2848,8 @@ class RoomCoordinator:
     ) -> None:
         """Store a mode asked by a request, inside a batch. Caller holds the lock.
 
-        Out of a holiday, every head owes it: the end of the holiday will not touch the room any
-        more, so a head that misses the request would keep the holiday setpoint.
+        Out of a holiday, every head owes it: a head that misses the request would keep the holiday
+        setpoint, for good if the room is back on its schedule (the end then leaves it as it is).
         """
         room = self._store.get(room_id)
         if (

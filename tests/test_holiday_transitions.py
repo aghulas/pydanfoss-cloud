@@ -281,16 +281,41 @@ def test_overlapping_holidays_with_a_head_offline(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("mode", ["manual", "pause"])
-def test_mode_asked_during_the_holiday_outlives_it(tmp_path: Path, mode: str) -> None:
+def test_mode_asked_during_the_holiday_ends_with_it(tmp_path: Path, mode: str) -> None:
     site = _site(tmp_path)
     _away(site)
     site.run(70)
     site.ask("room/set-mode", room_id="r1", mode=mode, setpoint=15.0)
     site.run(5)
     site.published.clear()
-    site.run(120)
+    site.run(40)
     assert site.states() == [("setpoint", 15.0)] * 2
-    assert site.sets() == []
+    assert site.sets() == []  # kept while the holiday runs
+    late = site.heads["r1h1"]
+    site.online(late, False)
+    site.run(30)
+    site.online(late, True)
+    site.run(10)
+    assert site.states() == [BACK] * 2
+    assert site.store.get("r1").desired["mode"] == "schedule"
+    # Asked again after the end, it stays.
+    site.ask("room/set-mode", room_id="r1", mode=mode, setpoint=15.0)
+    site.run(60)
+    assert site.states() == [("setpoint", 15.0)] * 2
+
+
+def test_mode_asked_ends_with_a_cancelled_holiday_but_not_with_one_of_two(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site, "a", end=20)
+    _away(site, "b", end=20)
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="manual", setpoint=15.0)
+    site.ask("holiday/cancel", holiday_id="a")
+    site.run(5)
+    assert site.states() == [("setpoint", 15.0)] * 2
+    site.ask("holiday/cancel", holiday_id="b")
+    site.run(5)
+    assert site.states() == [BACK] * 2
 
 
 @pytest.mark.parametrize("mode", ["manual", "pause"])
@@ -546,7 +571,7 @@ def test_request_during_the_holiday_missed_by_a_head(tmp_path: Path, request_: s
     wanted = ("setpoint", 18.0) if request_ == "manual" else BACK
     assert site.states() == [wanted] * 2
     site.run(60)
-    assert site.states() == [wanted] * 2
+    assert site.states() == [BACK] * 2  # the holiday is over
 
 
 def test_start_waits_for_a_disk_that_can_store_it(
