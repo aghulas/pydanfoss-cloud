@@ -62,6 +62,13 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.24.2** — `room_coordinator` / `room_hold` / `room_store`: when a room already put back on its schedule
+  by a request leaves a holiday (end, cancellation, edit), its heads are checked, with a read (`/get`), and
+  those not on their schedule get it and are followed. In 0.24.1 nothing was done for such a room: a head
+  that had missed the request (sent once when the room had already left the holiday, or sent by an older
+  version) kept its setpoint, with no `transition` shown, unless `reconcile_drift` was on. Heads on their
+  schedule are still not written. A `set-setpoint` asked during the holiday no longer outlives it in such a
+  room. No new option. Synthetic tests only: not tried on a real head yet.
 - **0.24.1** — `room_coordinator` / `room_hold` / `room_store`: the start and the end of a holiday are
   repeated until every head is read back, across restarts, broker outages and offline heads
   (`docs/holiday-transitions.md`). They were sent once: a head that missed the end stayed at the holiday

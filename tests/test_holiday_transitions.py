@@ -783,3 +783,348 @@ def test_refused_hold_leaves_the_return_owed(
         patch.setattr(site.store, "_write", _no_space)
         assert "cannot be stored" in site.hold(hours=3)["error"]
     assert site.store.transitions() != []
+
+
+# --- a room already back on its schedule when the holiday ends ------------------------------------
+
+
+@pytest.mark.parametrize("fault", ["offline", "lost"])
+def test_second_request_missed_by_a_head_is_made_up_at_the_end(tmp_path: Path, fault: str) -> None:
+    """Manual, then schedule again, during the holiday: only the first one was followed."""
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="manual", setpoint=15.0)
+    site.run(5)
+    assert site.store.transitions() == []
+    late = site.heads["r1h1"]
+    if fault == "offline":
+        site.online(late, False)
+    else:
+        late.lose_writes = True
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    if fault == "offline":
+        site.online(late, True)
+    late.lose_writes = False
+    site.run(20)
+    assert (late.mode, late.setpoint) == ("setpoint", 15.0)
+    site.run(40)
+    assert (late.mode, late.setpoint) == BACK
+    assert site.heads["r1h0"].mode == "schedule"
+    assert site.store.transitions() == []
+
+
+def _stored_by_an_older_version(site: Site) -> None:
+    data = json.loads(site.path.read_text())
+    data.pop("transitions", None)
+    site.path.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("back", ["before", "after"])
+def test_request_missed_under_an_older_version_is_made_up_at_the_end(
+    tmp_path: Path, back: str
+) -> None:
+    """The file of an older version tells nothing of the heads that missed a request."""
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    late = site.heads["r1h1"]
+    site.online(late, False)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(2)
+    _stored_by_an_older_version(site)
+    site.boot()
+    if back == "before":
+        site.online(late, True)
+    site.run(60)
+    if back == "after":
+        assert _transition(site)["heads_owed"] == ["0xr1h1"]
+        site.online(late, True)
+        site.run(5)
+    assert site.states() == [BACK] * 2
+    assert site.store.transitions() == []
+
+
+def test_end_writes_nothing_to_heads_already_on_their_schedule(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    head = site.heads["r1h0"]
+    head.setpoint = head.cache["occupied_heating_setpoint"] = 22.0
+    site.report(head)  # a dial turned since
+    site.published.clear()
+    site.run(60)
+    assert site.sets() == []
+    assert site.states() == [("schedule", 22.0), BACK]
+    assert site.store.get_holiday("away").active is False
+
+
+def test_end_keeps_following_a_return_already_owed(tmp_path: Path) -> None:
+    """The room is on its schedule and a head still owes it: same change, same start."""
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    site.online(site.heads["r1h1"], False)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    since = _transition(site)["since"]
+    site.run(60)
+    seen = _transition(site)
+    assert (seen["since"], seen["heads_owed"], seen["overdue"]) == (since, ["0xr1h1"], True)
+    site.online(site.heads["r1h1"], True)
+    site.run(5)
+    assert site.states() == [BACK] * 2
+
+
+def _back_early(site: Site) -> None:
+    """Holiday running, then manual and schedule asked: only the first request is followed."""
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="manual", setpoint=15.0)
+    site.run(5)
+
+
+@pytest.mark.parametrize("how", ["remove", "postpone", "cancel"])
+def test_request_missed_is_made_up_when_the_room_leaves_early(tmp_path: Path, how: str) -> None:
+    site = _site(tmp_path, rooms=2)
+    _away(site, end=20)
+    _back_early(site)
+    late = site.heads["r1h1"]
+    site.online(late, False)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.online(late, True)
+    if how == "remove":
+        assert _away(site, end=20, room_ids=["r2"])["status"] == "ok"
+    elif how == "postpone":
+        assert _away(site, start=30, end=40)["status"] == "ok"
+    else:
+        site.ask("holiday/cancel", holiday_id="away")
+    site.run(5)
+    assert (late.mode, late.setpoint) == BACK
+    assert site.store.transitions() == []
+
+
+def test_setpoint_asked_during_the_holiday_does_not_come_back_at_its_end(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site, end=3)
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    site.ask("room/set-setpoint", room_id="r1", setpoint=14.0)
+    for head in site.heads.values():  # the next change of the schedule
+        head.setpoint = head.cache["occupied_heating_setpoint"] = 16.0
+        site.report(head)
+    late = site.heads["r1h1"]
+    late.mode = late.cache["programming_operation_mode"] = "setpoint"
+    site.report(late)
+    site.published.clear()
+    site.run(120)
+    assert site.states() == [("schedule", 16.0)] * 2  # after 17:00
+    assert all("r1h1" in t for t, _b in site.sets())
+    assert "setpoint" not in site.store.get("r1").desired
+
+
+def test_restart_across_the_end_keeps_a_dial(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    head = site.heads["r1h0"]
+    head.setpoint = head.cache["occupied_heating_setpoint"] = 22.0
+    site.wall += timedelta(hours=1)
+    site.published.clear()
+    site.boot()
+    site.run(5)
+    assert site.sets() == [] and site.store.transitions() == []
+    assert site.states() == [("schedule", 22.0), BACK]
+
+
+def test_echo_of_a_missed_request_is_read_at_the_end(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site)
+    _back_early(site)
+    late = site.heads["r1h1"]
+    late.lose_writes = late.lying_echo = True
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    late.lose_writes = False
+    site.run(60)
+    assert (late.mode, late.setpoint) == BACK
+    assert site.store.transitions() == []
+
+
+def test_request_while_the_heads_are_checked_wins(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    late = site.heads["r1h1"]
+    site.online(late, False)
+    site.run(46)
+    assert "check" in site.store.transition("r1").heads.values()
+    assert _transition(site)["heads_owed"] == ["0xr1h1"]
+    site.boot()  # kept across a restart
+    assert "check" in site.store.transition("r1").heads.values()
+    assert _transition(site)["heads_owed"] == ["0xr1h1"]
+    site.ask("room/set-mode", room_id="r1", mode="manual", setpoint=18.0)
+    site.online(late, True)
+    site.run(5)
+    assert site.states() == [("setpoint", 18.0)] * 2
+    assert site.store.transitions() == []
+
+
+def test_head_on_the_wrong_programme_is_made_up(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    late = site.heads["r1h1"]
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    site.store.update_desired("r1", {"preheat": True})
+    site.published.clear()
+    site.run(60)
+    assert {t.split("/")[1] for t, _b in site.sets()} == {"r1h0", late.name}
+    assert late.mode == "schedule_with_preheat"
+
+
+def test_only_the_head_that_missed_the_request_is_written(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site)
+    _back_early(site)
+    head, late = site.heads.values()
+    site.online(late, False)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.online(late, True)
+    head.setpoint = head.cache["occupied_heating_setpoint"] = 22.0
+    site.report(head)
+    site.published.clear()
+    site.run(60)
+    assert site.states() == [("schedule", 22.0), BACK]
+    assert {t.split("/")[1] for t, _b in site.sets()} == {late.name}
+
+
+def test_end_adds_a_head_to_a_return_already_owed(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    head, late = site.heads.values()
+    site.online(late, False)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    since = _transition(site)["since"]
+    head.mode = head.cache["programming_operation_mode"] = "setpoint"
+    head.lose_writes = True
+    site.report(head)
+    site.run(50)
+    seen = _transition(site)
+    assert (seen["since"], seen["heads_owed"]) == (since, ["0xr1h0", "0xr1h1"])
+    head.lose_writes = False
+    site.online(late, True)
+    site.run(10)
+    assert [h.mode for h in site.heads.values()] == ["schedule"] * 2
+    assert site.store.transitions() == []
+
+
+def test_head_silent_or_offline_for_long_is_owed(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    _away(site)
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    late = site.heads["r1h1"]
+    site.online(late, False)
+    site.published.clear()
+    site.run(55)
+    assert site.sets() == []
+    site.run(20)
+    assert list(site.store.transition("r1").heads.values()) == ["returned", "owed"]
+    site.online(late, True)
+    site.run(5)
+    assert site.states() == [BACK] * 2
+
+
+def _checked(tmp_path: Path, **options: Any) -> tuple[Site, Any, Any]:
+    """A room back on its schedule during its holiday, with the dial of its first head turned."""
+    site = _site(tmp_path, **options)
+    _away(site)
+    site.run(70)
+    site.ask("room/set-mode", room_id="r1", mode="schedule")
+    site.run(5)
+    head, other = list(site.heads.values())[:2]
+    head.setpoint = head.cache["occupied_heating_setpoint"] = 22.0
+    site.report(head)
+    site.published.clear()
+    return site, head, other
+
+
+def _gets(site: Site, name: str = "") -> int:
+    return len([t for t, _b in site.published if t.endswith(f"{name}/get")])
+
+
+def test_head_without_a_known_state_is_read_before_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, head, _other = _checked(tmp_path)
+    site.wall += timedelta(hours=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(site, "report", lambda _head: None)  # Zigbee2MQTT retains no state
+        site.boot()
+    site.run(20)
+    assert _gets(site, "r1h0") >= 1
+    assert site.sets() == [] and head.setpoint == 22.0
+    assert site.store.transitions() == []
+
+
+def test_short_absence_after_a_long_check_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, head, _other = _checked(tmp_path)
+    radio = site.radio
+    with monkeypatch.context() as patch:
+        patch.setattr(site, "radio", site.pending.clear)  # no read is answered
+        site.run(100)
+        assert _transition(site)["overdue"] is True
+        site.online(head, False)
+        site.step()
+        site.online(head, True)
+        site.run(1)
+    assert site.radio == radio
+    site.run(10)
+    assert site.sets() == [] and head.setpoint == 22.0
+    assert site.store.transitions() == []
+
+
+def test_checks_are_spread(tmp_path: Path) -> None:
+    site = _site(tmp_path, rooms=5)
+    _away(site)
+    site.run(70)
+    for room in site.rooms:
+        site.ask("room/set-mode", room_id=room, mode="schedule")
+    site.run(44)
+    most = 0
+    for _ in range(40):
+        site.published.clear()
+        site.step()
+        most = max(most, _gets(site))
+        assert site.sets() == []
+    assert 1 <= most <= 4
+    assert site.store.transitions() == []
+
+
+def test_checks_do_not_delay_the_writes(tmp_path: Path) -> None:
+    site = _site(tmp_path, rooms=5)
+    _away(site)
+    site.run(70)
+    *checked, last = site.rooms
+    for room in checked:
+        site.ask("room/set-mode", room_id=room, mode="schedule")
+    site.run(44)
+    for _ in range(40):
+        site.published.clear()
+        site.step()
+        if site.sets():
+            break
+    assert _gets(site) == 4  # in the same pass as the writes
+    assert {t.split("/")[1] for t, _b in site.sets()} == {f"{last}h0", f"{last}h1"}

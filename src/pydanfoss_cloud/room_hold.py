@@ -74,6 +74,7 @@ class HeadWrite:
     dev: DanfossDevice
     payloads: list[dict[str, Any]]
     read: bool = False
+    check: bool = False  # a read of its own, not the proof of a write: limited per pass too
 
 
 @dataclass
@@ -189,11 +190,13 @@ class HoldTracker:
         Zigbee2MQTT may show a write of theirs that was lost.
         """
         run = self._runs.get((transition.hold_id, addr))
-        if (
-            run is not None
-            and run.get_seq is not None
-            and seq > run.get_seq
-            and not self._returned(transition, room, dev, run, wall)
+        if run is None or run.get_seq is None or seq <= run.get_seq:
+            return
+        checked = transition.heads.get(addr) == "check"
+        if not (
+            _on_programme(dev, room)
+            if checked
+            else self._returned(transition, room, dev, run, wall)
         ):
             run.get_seq = run.get_at = None
 
@@ -209,8 +212,9 @@ class HoldTracker:
         now: float,
         wall: datetime,
         budget: int,
+        checks: int = 0,
     ) -> tuple[_H, list[HeadWrite]]:
-        """Follow the heads of ``hold``; write at most ``budget`` of them."""
+        """Follow the heads of ``hold``; write at most ``budget`` of them, first read ``checks``."""
         heads = dict(hold.heads)
         target = hold.target
         if isinstance(hold, RoomTransition):
@@ -218,6 +222,7 @@ class HoldTracker:
                 # A later request: the heads still owed get that instead. The others are done, and
                 # the request itself writes them.
                 target = transition_target(room)
+                heads = hold.retarget(target).heads
                 self.restart_heads(hold.hold_id)
         elif hold.state == "returning" and target != return_target(room):
             # A holiday or a request changed what must apply: every head is owed the new state.
@@ -226,7 +231,15 @@ class HoldTracker:
             self.restart_heads(hold.hold_id)
 
         writes: list[HeadWrite] = []
-        for addr, phase in heads.items():
+        for addr, phase in list(heads.items()):
+            if phase == "check":
+                heads[addr], read = self._check(
+                    hold.hold_id, room, addr, fleet, seqs, now, may_read=checks > 0
+                )
+                if read:
+                    writes.append(HeadWrite(fleet[addr], [], read=True, check=True))
+                    checks -= 1
+                phase = heads[addr]
             if phase not in ("pose", "owed"):
                 continue
             run = self._runs.setdefault((hold.hold_id, addr), _HeadRun(since=now, next_at=now))
@@ -278,6 +291,43 @@ class HoldTracker:
         if heads == hold.heads and target == hold.target:
             return hold, writes
         return replace(hold, heads=heads, target=target), writes
+
+    def _check(
+        self,
+        hold_id: str,
+        room: CoordinatorRoom,
+        addr: str,
+        fleet: Mapping[str, DanfossDevice],
+        seqs: Mapping[str, int],
+        now: float,
+        *,
+        may_read: bool,
+    ) -> tuple[str, bool]:
+        """A head that should already be on its schedule: ``(phase, ask for a read)``.
+
+        Read before anything is written, so a dial turned since is kept. Owed when it shows another
+        mode, or once it has been offline or without a known mode for too long. One that looks right
+        but does not answer is asked again, without limit: nothing says that it needs a write.
+        """
+        run = self._runs.setdefault((hold_id, addr), _HeadRun(since=now, next_at=now))
+        dev = fleet.get(addr)
+        online = dev is not None and dev.online
+        if dev is not None and online and dev.schedule_active is not None:
+            if _on_programme(dev, room):
+                run.since = now  # the time offline or unknown counts from here
+                if run.get_at is None and not may_read:
+                    return "check", False
+                done, read = self._verify(run, seqs.get(addr, 0), now)
+                return ("returned" if done else "check"), read
+        elif now - run.since < HOLD_RETRY_DELAYS_S[-1]:
+            if not online or not may_read:
+                return "check", False
+            if run.get_at is not None and now - run.get_at < HOLD_VERIFY_RETRY_S:
+                return "check", False
+            run.get_seq, run.get_at = seqs.get(addr, 0), now
+            return "check", True
+        self._runs.pop((hold_id, addr))
+        return "owed", False
 
     @staticmethod
     def _verify(run: _HeadRun, seq: int, now: float) -> tuple[bool, bool]:
@@ -359,6 +409,14 @@ def _close(reported: float | None, wanted: float) -> bool:
 
 def _holds(dev: DanfossDevice, hold: RoomHold) -> bool:
     return dev.schedule_active is False and _close(dev.setpoint, hold.setpoint)
+
+
+def _on_programme(dev: DanfossDevice, room: CoordinatorRoom) -> bool:
+    """On its schedule, whatever its setpoint: somebody may have turned the dial."""
+    return dev.schedule_active is True and dev.preheat in (
+        None,
+        bool(room.desired.get("preheat")),
+    )
 
 
 def _within_limits(dev: DanfossDevice, wanted: float) -> float:

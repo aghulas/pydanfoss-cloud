@@ -15,12 +15,13 @@ moment must not stay at the old setpoint: **each head owes the change until it i
   ([`room-hold.md`](room-hold.md), "read back"): repeated 1 to 15 minutes apart, without limit,
   until a report matches and a read (`/get`) still does. A head that comes back online is tried at
   once. As with holds, keep the `availability` function of Zigbee2MQTT on.
-- A head is never written again once it is read back: a dial turned later is kept. Turned before
+- A head is not written again for this change once it is read back: a dial turned later is kept. Turned before
   that (about half a minute after the write when all goes well), it can be overwritten.
 - As with holds, a head on its schedule that still shows another setpoint after three writes is taken
   as set by somebody, unless it shows the holiday temperature.
 - A head whose own limits exclude the holiday temperature is done at the nearest limit.
-- At most four heads are written per pass, holds included; the others wait for the next pass.
+- At most four heads are written per pass, holds included, and at most four are checked for the first
+  time; the others wait for the next pass.
 - A head still owed is left out of `reconcile_drift`, which goes on for the others.
 
 Until every head is read back, the room carries `transition` in `<base>/bridge/rooms`:
@@ -44,8 +45,19 @@ Until every head is read back, the room carries `transition` in `<base>/bridge/r
 - **A room set to another mode during the holiday** (`manual`, `pause`, `schedule`) keeps it until
   the holiday ends or is cancelled, and every head owes that mode from the request on. Then the room
   goes back to its schedule, whatever its mode, unless another holiday is still running on it. To
-  keep it in `manual` or `pause`, ask again after the end. A `set-setpoint` alone does not count: the room is still on
-  holiday, and goes back to its schedule at the end.
+  keep it in `manual` or `pause`, ask again after the end. A `set-setpoint` alone does not count: the
+  room is still on holiday, and goes back to its schedule at the end.
+- **Requests not followed.** Once every head is read back out of the holiday, a later request is sent as
+  on any other day: a few tries, then `reconcile_drift` if it is on. So is a `set-setpoint` during the
+  holiday. A mode missed that way is made up for when the room leaves its last holiday.
+- **A room already back on its schedule when it leaves the holiday** (its end, a cancellation or an
+  edit): its heads are checked, and the room carries `transition` meanwhile. A head that looks right is
+  read (`/get`) and not written if it is on its schedule, so a dial turned since is kept. A head shown in
+  another mode is owed the schedule at once; so is one offline, or whose mode is unknown, for 15 minutes,
+  and a dial turned on it can be lost. A head that looks right but never answers is read again every five
+  minutes: `overdue` tells it. This also makes up for a request missed under an older version.
+- **Limit of the proof.** Any report after the read counts as its answer. If the read is lost and
+  Zigbee2MQTT repeats a wrong remembered mode with another value, the head is taken as done.
 - **Overlapping holidays**: leaving one puts the room on the other running one, even if a request had
   taken the room out of that other one before.
 - **A hold**: a holiday edge during an open hold writes nothing, the return of the hold takes the

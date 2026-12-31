@@ -683,7 +683,9 @@ class RoomCoordinator:
                     if owed is not None and not self._transition_blocked_locked(owed):
                         # Already written by the hold pass, more often.
                         members_due = [
-                            d for d in members if owed.heads.get(normalize_address(d.id)) != "owed"
+                            d
+                            for d in members
+                            if owed.heads.get(normalize_address(d.id)) not in owed.PENDING
                         ]
                     else:
                         members_due = members
@@ -2579,7 +2581,7 @@ class RoomCoordinator:
             if updated is not None:
                 self._save_holds_locked([updated])
         for transition in self._store.transitions():
-            if transition.heads.get(addr) == "owed":
+            if transition.heads.get(addr) in transition.PENDING:
                 self._holds.note_transition_report(
                     transition,
                     self._store.get(transition.room_id),
@@ -2596,7 +2598,7 @@ class RoomCoordinator:
             # Before anything is judged: states replayed by the broker are not answers.
             self._hold_generation = generation
             self._holds.link_restored()
-        budget = HOLD_HEADS_PER_PASS
+        budget = checks = HOLD_HEADS_PER_PASS  # apart: a head that never answers delays no write
         expired = [h.hold_id for h in self._store.holds() if is_expired(h, wall)]
         if expired:
             self._save_holds_locked([], drop=expired)
@@ -2613,12 +2615,13 @@ class RoomCoordinator:
             budget -= sum(1 for w in planned if not w.read)
         for transition in self._store.transitions():
             try:
-                planned = self._plan_transition_locked(transition, mono, wall, budget)
+                planned = self._plan_transition_locked(transition, mono, wall, budget, checks)
             except Exception:
                 _LOGGER.exception("room coordinator: room %s not followed", transition.room_id)
                 continue
             writes.extend(planned)
             budget -= sum(1 for w in planned if not w.read)
+            checks -= sum(1 for w in planned if w.check)
         return writes
 
     def _plan_hold_locked(
@@ -2777,8 +2780,8 @@ class RoomCoordinator:
         """Take ``room_id`` out of ``hol``: to another running holiday, else its schedule.
 
         A room set to manual or pause meanwhile goes back to its schedule too: left there, it could
-        still be cold at the reopening. One already back on its schedule by a request is left as it
-        is: its heads already owe it (:meth:`_change_mode_locked`).
+        still be cold at the reopening. In one already back on its schedule by a request, the
+        heads are read first: see :meth:`_check_schedule_locked`.
         """
         try:
             room = self._store.get(room_id)
@@ -2791,6 +2794,7 @@ class RoomCoordinator:
                 self._enter_holiday_locked(room, other.temperature, wall)
             return
         if mode == "schedule":
+            self._check_schedule_locked(room, hol, wall)
             return
         held = room.desired.get("setpoint")
         desired = {**room.desired, "mode": "schedule"}
@@ -2800,6 +2804,28 @@ class RoomCoordinator:
             float(held) if isinstance(held, (int, float)) else hol.temperature,
             wall,
         )
+
+    def _check_schedule_locked(
+        self, room: CoordinatorRoom, hol: CoordinatorHoliday, wall: datetime
+    ) -> None:
+        """``room`` is already back on its schedule when it leaves ``hol``: its heads may not be.
+
+        Only the request that takes a room out of a holiday is followed; a later one, or one sent by
+        an older version, may have been missed. Each head is read, and written only if needed. A
+        ``set-setpoint`` asked during the holiday ends with it, as in the other modes.
+        """
+        if self._store.open_hold(room.room_id) is not None:
+            return  # its return takes every head to the schedule
+        room = replace(room, desired={k: v for k, v in room.desired.items() if k != "setpoint"})
+        owed = self._store.transition(room.room_id)
+        self._begin_transition_locked(room, hol.temperature, wall)
+        begun = self._store.transition(room.room_id)
+        if begun is None:
+            return
+        before = owed.heads if owed is not None else {}
+        heads = {a: "owed" if before.get(a) == "owed" else "check" for a in begun.heads}
+        since = owed.returning_since if owed is not None else begun.returning_since
+        self._store.update_transition(replace(begun, heads=heads, returning_since=since))
 
     def _begin_transition_locked(
         self, room: CoordinatorRoom, leaving: float, wall: datetime
@@ -2849,7 +2875,7 @@ class RoomCoordinator:
         """Store a mode asked by a request, inside a batch. Caller holds the lock.
 
         Out of a holiday, every head owes it: a head that misses the request would keep the holiday
-        setpoint, for good if the room is back on its schedule (the end then leaves it as it is).
+        setpoint until the end. A later mode request is not followed; the end makes up for it.
         """
         room = self._store.get(room_id)
         if (
@@ -2861,7 +2887,7 @@ class RoomCoordinator:
             owed = self._store.transition(room_id)
             if owed is not None and owed.target != transition_target(room):
                 # Now, not at the next pass: it would forget what the job of the request wrote.
-                self._store.update_transition(replace(owed, target=transition_target(room)))
+                self._store.update_transition(owed.retarget(transition_target(room)))
                 self._holds.restart_heads(owed.hold_id)
             return
         held = room.desired.get("setpoint")
@@ -2913,12 +2939,12 @@ class RoomCoordinator:
             "heads_owed": [
                 a
                 for a in transition.members
-                if transition.heads.get(normalize_address(a)) == "owed"
+                if transition.heads.get(normalize_address(a)) in transition.PENDING
             ],
         }
 
     def _plan_transition_locked(
-        self, transition: RoomTransition, mono: float, wall: datetime, budget: int
+        self, transition: RoomTransition, mono: float, wall: datetime, budget: int, checks: int
     ) -> list[HeadWrite]:
         room = self._store.get(transition.room_id)
         members = {normalize_address(a) for a in room.members}
@@ -2946,7 +2972,7 @@ class RoomCoordinator:
         if blocked or self._transport_connected() is False:
             return []
         if self._room_busy(transition.room_id):
-            budget = 0  # a request is writing this room: only read back what it wrote
+            budget = checks = 0  # a request is writing this room: only read back what it wrote
         updated, planned = self._holds.evaluate(
             transition,
             room,
@@ -2955,6 +2981,7 @@ class RoomCoordinator:
             now=mono,
             wall=wall,
             budget=budget,
+            checks=checks,
         )
         if set(updated.heads.values()) <= {"returned"}:
             self._close_transition_locked(updated)
@@ -3233,6 +3260,7 @@ class RoomCoordinator:
         postponed = wall < parse_iso_datetime(start_s, default_tz=wall.tzinfo)
         ended = wall >= parse_iso_datetime(end_s, default_tz=wall.tzinfo)
         leaving: list[str] = []
+        checked: list[str] = []
         retuned: list[str] = []
         if before is not None and before.active:
             # Rooms on this holiday whose heads this edit changes. A room set by hand since (no
@@ -3240,7 +3268,10 @@ class RoomCoordinator:
             for rid in before.saved_modes:
                 if rid not in known:
                     continue
-                if self._store.get(rid).desired.get("mode") != "holiday":
+                mode = self._store.get(rid).desired.get("mode")
+                if mode == "schedule" and (postponed or rid not in room_ids):
+                    checked.append(rid)  # a head may have missed the request: read, no refusal
+                if mode != "holiday":
                     continue
                 if postponed or rid not in room_ids:
                     leaving.append(rid)
@@ -3274,7 +3305,7 @@ class RoomCoordinator:
                     if running
                     else {},
                 )
-            for rid in leaving:
+            for rid in (*leaving, *checked):
                 self._leave_holiday_locked(rid, hol, wall)
             for rid in retuned:
                 self._enter_holiday_locked(self._store.get(rid), temp, wall)

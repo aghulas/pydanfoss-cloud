@@ -237,7 +237,7 @@ class RoomHold:
             # Anything unreadable falls on the safe side: written again, returned again.
             fallback, allowed = {
                 "active": ("pose", {"held", "failed", "replaced"}),
-                "returning": ("owed", {"returned"}),
+                "returning": ("owed", {"returned", "check"}),
                 "closed": ("owed", {"returned"}),
             }[state]
             return cls(
@@ -268,7 +268,16 @@ class RoomTransition(RoomHold):
 
     Followed like the return of a hold, but it refuses no request: it brings the heads to
     ``room.desired``, whatever that becomes. At most one per room; ``hold_id`` derives from it.
+
+    A head in ``check`` should already be on its schedule: it is read, and owed only if it is not.
     """
+
+    PENDING = ("owed", "check")
+
+    def retarget(self, target: str) -> Self:
+        """A later request: every head still followed is owed that instead."""
+        heads = {a: "owed" if p == "check" else p for a, p in self.heads.items()}
+        return replace(self, target=target, heads=heads)
 
     @classmethod
     def begin(
