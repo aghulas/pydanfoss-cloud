@@ -14,6 +14,8 @@ own prefix** — never inside Zigbee2MQTT's namespace:
 - ``<base>/bridge/relays`` (retained): boiler relays paired to Zigbee2MQTT (``relays_z2m``), their
   shadow decision and drive status (:mod:`pydanfoss_cloud.relay_z2m`,
   :mod:`pydanfoss_cloud.relay_drive`, ``docs/relay-zigbee2mqtt.md``),
+- ``<base>/bridge/holds`` (retained, once used): bounded room holds and their returns
+  (:mod:`pydanfoss_cloud.room_hold`, ``docs/room-hold.md``),
 - ``<base>/bridge/request/<action>`` -> ``<base>/bridge/response/<action>``.
 
 **All write stages are closed by default** (§7, project rule):
@@ -25,6 +27,8 @@ own prefix** — never inside Zigbee2MQTT's namespace:
 - Autonomous / reactive loops (Stage 3 sensor feed, Stage 5 reconciliation, Stage 6 load mean,
   Stage 7 holidays & open-window propagation) additionally require their own opt-in flag
   (all ``False`` by default).
+- ``room/hold`` additionally requires ``enable_holds`` (``False`` by default). Turning it off
+  refuses new holds and returns the rooms still held.
 """
 
 from __future__ import annotations
@@ -81,9 +85,21 @@ from .room_control import (
     RoomTelemetryTracker,
     WindowPropagationTracker,
 )
+from .room_hold import (
+    DEFAULT_HOLD_MAX_DURATION_S,
+    HOLD_HEADS_PER_PASS,
+    HeadWrite,
+    HoldTracker,
+    build_hold_view,
+    is_expired,
+    return_first,
+    return_target,
+    without_held_keys,
+)
 from .room_store import (
     CoordinatorHoliday,
     CoordinatorRoom,
+    RoomHold,
     RoomStore,
     RoomStoreError,
     normalize_address,
@@ -156,6 +172,9 @@ _SCHEDULE_GET_ACTIONS = frozenset({"room/get-schedule", "get_schedule"})
 _SCHEDULE_RESTORE_ACTIONS = frozenset({"room/restore-schedule", "restore_schedule"})
 _COMFORT_SETBACK_ACTIONS = frozenset({"room/set-comfort-setback", "room/set-setpoints"})
 _MODE_ACTION = "room/set-mode"
+_HOLD_ACTION = "room/hold"
+_RELEASE_HOLD_ACTION = "room/release-hold"
+_HOLD_ACTIONS = frozenset({_HOLD_ACTION, _RELEASE_HOLD_ACTION})
 _SETTINGS_ACTION = "room/set-settings"
 # Response topic of the one-off job that sends a new room's settings (site defaults) to its heads.
 _APPLY_DEFAULTS_ACTION = "room/apply-defaults"
@@ -277,6 +296,15 @@ class _ReconnectCountingTransport(PahoMqttTransport):
         if rc == 0:
             self.connect_generation += 1
 
+    def _on_message(self, client: Any, userdata: Any, msg: Any) -> None:
+        """Drop hold requests replayed by the broker: each restart would apply them again."""
+        topic = str(getattr(msg, "topic", ""))
+        prefix = f"{self._base}/bridge/request/"
+        if getattr(msg, "retain", False) and topic.removeprefix(prefix) in _HOLD_ACTIONS:
+            _LOGGER.warning("room coordinator: retained request %s ignored", topic)
+            return
+        super()._on_message(client, userdata, msg)
+
 
 class RoomCoordinator:
     """Room coordinator over a Zigbee2MQTT prefix, transport-agnostic (testable).
@@ -305,6 +333,8 @@ class RoomCoordinator:
         reconcile_max_attempts: int = RECONCILE_MAX_ATTEMPTS,
         feed_load_mean: bool = False,
         enable_holidays: bool = False,
+        enable_holds: bool = False,
+        hold_max_duration_s: float = DEFAULT_HOLD_MAX_DURATION_S,
         propagate_window_open: bool = False,
         window_open_max_duration_s: float = WINDOW_OPEN_MAX_DURATION_S,
         detect_schedule_loss: bool = False,
@@ -384,6 +414,16 @@ class RoomCoordinator:
             cooldown_s=reconcile_cooldown_s,
             max_attempts=reconcile_max_attempts,
         )
+        # Bounded holds: ``_hold_pass`` serializes a decision and its writes, so that a return can
+        # never be overtaken by the pose decided before it. Always taken BEFORE ``_lock``.
+        self._enable_holds = enable_holds
+        self._hold_max_duration_s = hold_max_duration_s
+        if not 0 < hold_max_duration_s < float("inf"):
+            raise ValueError("hold_max_duration_s must be a positive number of seconds")
+        self._holds = HoldTracker(keeps_schedule=mode_change_keeps_schedule)
+        self._hold_generation: int | None = None
+        self._hold_pass = threading.RLock()
+        self._hold_warned: set[str] = set()
         self._windows = WindowPropagationTracker(max_duration_s=window_open_max_duration_s)
 
         # Boiler relay SHADOW MODE (read only, on by default: it only reads the local broker). Its
@@ -435,10 +475,16 @@ class RoomCoordinator:
                     armed=bool(relay_drive and cfg.drive), settings=settings
                 )
 
+        # Write jobs running: thread -> room.
+        self._room_jobs: dict[threading.Thread, str] = {}
+
         # normalized address -> reported device / friendly mapping / optional schedule_<day>
         self._fleet: dict[str, DanfossDevice] = {}
         self._friendly_to_addr: dict[str, str] = {}
         self._addr_to_friendly: dict[str, str] = {}
+        # Last availability per name, for the holds only: a retained one may arrive before
+        # ``bridge/devices``, and the head then looks online to everything else.
+        self._availability: dict[str, bool] = {}
         self._reported_schedules: dict[str, dict[str, Any]] = {}
 
         # Single re-entrant lock + condition for state confirmations and thread safety.
@@ -579,6 +625,10 @@ class RoomCoordinator:
         reconcile_writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
         window_writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
 
+        # First, and on its own: no fault elsewhere may hold back a room that is owed its return,
+        # and ``max_writes_per_tick`` (which drops the excess) never applies to it.
+        self._run_holds(mono, wall)
+
         pending_settings: list[tuple[CoordinatorRoom, list[DanfossDevice]]] = []
         with self._lock:
             if self._enable_holidays:
@@ -588,8 +638,10 @@ class RoomCoordinator:
                 if room.room_id not in self._armed_rooms:
                     continue
                 members = self._members_of(room.members)
+                held_open = self._store.open_hold(room.room_id) is not None
                 if (
                     room.settings_pending
+                    and not held_open
                     and room.members
                     and len(members) == len(room.members)
                     and all(dev.online for dev in members)
@@ -612,13 +664,13 @@ class RoomCoordinator:
                         )
                     )
                 if self._reconcile_drift:
-                    held = room
+                    held = without_held_keys(room) if held_open else room
                     if room.settings_pending:
                         # The one-off job sends these (this tick, or once every member is online).
                         held = replace(
-                            room,
+                            held,
                             desired={
-                                k: v for k, v in room.desired.items() if k not in ROOM_SETTING_KEYS
+                                k: v for k, v in held.desired.items() if k not in ROOM_SETTING_KEYS
                             },
                         )
                     reconcile_writes.extend(
@@ -1004,6 +1056,7 @@ class RoomCoordinator:
 
             self._state_seq[key] = self._state_seq.get(key, 0) + 1
             self._state_cv.notify_all()
+            self._note_held_locked(key, dev)
 
             # Event-driven Stage 3 sensor feed & Stage 7B open-window propagation.
             reactive_writes = self._evaluate_event_driven_locked(key, dev, now)
@@ -1051,12 +1104,16 @@ class RoomCoordinator:
         now = self._now()
         reactive_writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
         with self._lock:
+            was_offline = self._availability.get(friendly) is False
+            self._availability[friendly] = online
             addr = self._friendly_to_addr.get(friendly)
             dev = self._fleet.get(addr) if addr else None
             if dev is None:
                 return
             if online and dev.online is False:
                 self._signal_schedule_watch(normalize_address(dev.id), REASON_ONLINE)
+            if online and (was_offline or not dev.online):
+                self._holds.head_back(normalize_address(dev.id), now)
             dev.online = online
             if dev.is_sensor and online:
                 self._telemetry.note_sensor_seen(addr or normalize_address(dev.id), now)
@@ -1075,6 +1132,11 @@ class RoomCoordinator:
             if dev is not None:
                 out.append(dev)
         return out
+
+    def _for_hold(self, dev: DanfossDevice) -> DanfossDevice:
+        """``dev`` with the last availability received, even before ``bridge/devices``."""
+        friendly = self._addr_to_friendly.get(normalize_address(dev.id), dev.name)
+        return replace(dev, online=self._availability.get(friendly, dev.online))
 
     def _transport_connected(self) -> bool | None:
         connected = getattr(self._tx, "connected", None)
@@ -1168,13 +1230,17 @@ class RoomCoordinator:
             for room in rooms:
                 members = self._members_of(room.members)
                 sensor = self._fleet.get(normalize_address(room.sensor)) if room.sensor else None
+                open_hold = self._store.open_hold(room.room_id)
                 view = build_room_view(
                     room,
                     members,
                     sensor,
                     reconcile_blocked=self._reconcile.blocked_members(room),
                     now=wall_now,
+                    drift_room=without_held_keys(room) if open_hold else None,
                 )
+                if open_hold:
+                    view["hold_id"] = open_hold.hold_id
                 armed_source = self._armed_source(room.room_id)
                 view["armed"] = armed_source is not None
                 view["armed_source"] = armed_source
@@ -1185,6 +1251,18 @@ class RoomCoordinator:
             holidays_payload = build_holidays_view(self._store.holidays(), now=wall_now)
 
             heat = build_heat_demand(heat_members, names, valid_for_s=self._valid)
+            armed_rooms = self._armed_rooms
+            holds_json = json.dumps(
+                {
+                    h.hold_id: build_hold_view(
+                        h,
+                        {a: self._for_hold(d) for a, d in self._fleet.items()},
+                        blocked=self._hold_blocked_locked(h, armed_rooms),
+                        overdue=self._holds.is_overdue(h, now=self._now(), wall=wall_now),
+                    )
+                    for h in self._store.holds()
+                }
+            )
 
         rooms_json = json.dumps(views)
         holidays_json = json.dumps(holidays_payload)
@@ -1204,6 +1282,12 @@ class RoomCoordinator:
                 force=force,
                 record=record,
             )
+            holds_topic = f"{self._base}/bridge/holds"
+            # Nothing on this topic for an installation that does not use holds.
+            if self._enable_holds or holds_json != "{}" or holds_topic in self._published:
+                self._publish_retained_if_changed(
+                    holds_topic, holds_json, holds_json, force=force, record=record
+                )
             heartbeat = max(1.0, self._valid / 3)
             stale = self._heat_demand_last is None or mono - self._heat_demand_last >= heartbeat
             if self._publish_retained_if_changed(
@@ -1324,6 +1408,8 @@ class RoomCoordinator:
             return None
         if not isinstance(payload, dict) or payload.get("transaction") is None:
             return None
+        if action in _HOLD_ACTIONS:
+            return None  # ``hold_id`` already does it, and the answer must be the current state
         key = (action, json.dumps(payload["transaction"], sort_keys=True))
         digest = json.dumps(payload, sort_keys=True, default=str)
         now = self._now()
@@ -1396,8 +1482,13 @@ class RoomCoordinator:
                 addr = normalize_address(dev.id)
                 self._write_baseline[addr] = self._state_seq.get(addr, 0)
 
-    def _spawn_job(self, name: str, target: Callable[..., None], *args: Any) -> None:
+    def _spawn_job(self, kind: str, room_id: str, target: Callable[..., None], *args: Any) -> None:
+        name = f"{kind}-{room_id}"
         thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+        with self._lock:
+            for done in [t for t in self._room_jobs if t.ident is not None and not t.is_alive()]:
+                self._room_jobs.pop(done)
+            self._room_jobs[thread] = room_id
         self._jobs.append(thread)
         thread.start()
 
@@ -1422,14 +1513,37 @@ class RoomCoordinator:
             return
 
         self._capture_baselines(present)
-        with self._lock:
-            with contextlib.suppress(RoomStoreError):
-                self._store.update_desired(room.room_id, {"setpoint": value})
-            self._reconcile.reset_room(room.room_id)
+        # After the writes of a hold pass already decided, never between them.
+        with self._hold_pass, self._lock:
+            hold = self._store.open_hold(room.room_id)
+            returning = hold is not None and hold.state == "returning"
+            if hold is None:
+                with contextlib.suppress(RoomStoreError):
+                    self._store.update_desired(room.room_id, {"setpoint": value})
+            elif not returning:
+                # Reaches the heads, does not outlive the hold, and is not undone by a late pose.
+                heads = {a: "replaced" if p == "pose" else p for a, p in hold.heads.items()}
+                self._save_holds_locked([replace(hold, heads=heads)])
+            if not returning:
+                self._reconcile.reset_room(room.room_id)
+        if returning:
+            # Decided under the lock: answered even if the hold closes right now.
+            self._respond(
+                _SETPOINT_ACTION,
+                {
+                    "status": "error",
+                    "error": f"room {room.room_id!r} has an open hold: its heads are being "
+                    "returned, try again once it is closed (nothing was changed)",
+                    "job_status": "failed",
+                },
+                transaction,
+            )
+            return
         self.republish()
 
         self._spawn_job(
-            f"setpoint-{room.room_id}",
+            "setpoint",
+            room.room_id,
             self._run_setpoint_job,
             room.room_id,
             value,
@@ -1437,6 +1551,7 @@ class RoomCoordinator:
             absent,
             source,
             transaction,
+            None if hold is None else hold.hold_id,
         )
 
     def _run_setpoint_job(
@@ -1447,14 +1562,34 @@ class RoomCoordinator:
         absent: list[str],
         source: str,
         transaction: Any,
+        hold_id: str | None,
     ) -> None:
+        def _over() -> bool:
+            """The hold this request came over has ended: its return must not be undone."""
+            if hold_id is None:
+                return False
+            with self._lock:
+                hold = self._store.find_hold(hold_id)
+                return hold is None or hold.state != "active"
+
+        def _publish(dev: DanfossDevice, prop: str, written: float) -> None:
+            # Under the lock of the hold pass: a return always leaves after this write.
+            with self._hold_pass:
+                if not _over():
+                    self._publish_set(dev, prop, written)
+
+        def _confirm(dev: DanfossDevice, target: float) -> tuple[str, str | None]:
+            if _over():
+                return HEAD_UNREACHABLE, "the hold ended during the job: write dropped"
+            return self._confirm_setpoint(dev, target)
+
         job = run_setpoint_job(
             room_id=room_id,
             value=value,
             members=present,
             source=source,
-            publish_fn=self._publish_set,
-            confirm_fn=self._confirm_setpoint,
+            publish_fn=_publish,
+            confirm_fn=_confirm,
             retries=self._setpoint_retries,
         )
         for addr in absent:
@@ -1605,6 +1740,8 @@ class RoomCoordinator:
         if parsed is None:
             return
         payload, transaction, room = parsed
+        if self._refuse_while_held(action, room, transaction):
+            return
         present, absent = self._split_members(room)
 
         raw_days = payload.get("days")
@@ -1668,7 +1805,8 @@ class RoomCoordinator:
         else:
             prog_mode = "setpoint"
         self._spawn_job(
-            f"schedule-{room.room_id}",
+            "schedule",
+            room.room_id,
             self._run_schedule_job,
             action,
             room.room_id,
@@ -1745,6 +1883,8 @@ class RoomCoordinator:
         if parsed is None:
             return
         payload, transaction, room = parsed
+        if self._refuse_while_held(action, room, transaction):
+            return
         present, absent = self._split_members(room)
 
         raw_comfort = payload.get("comfort")
@@ -1817,7 +1957,8 @@ class RoomCoordinator:
                 else "setpoint"
             )
             self._spawn_job(
-                f"comfort-setback-{room.room_id}",
+                "comfort-setback",
+                room.room_id,
                 self._run_schedule_job,
                 action,
                 room.room_id,
@@ -1830,7 +1971,8 @@ class RoomCoordinator:
             )
         elif pause_sp is not None and current_mode == "pause":
             self._spawn_job(
-                f"pause-setpoint-{room.room_id}",
+                "pause-setpoint",
+                room.room_id,
                 self._run_pause_or_mode_job,
                 action,
                 room.room_id,
@@ -1924,14 +2066,23 @@ class RoomCoordinator:
         self._capture_baselines(present)
         with self._lock:
             self._store.update_desired(room.room_id, desired_updates, remove_keys=remove_keys)
+            hold = self._store.open_hold(room.room_id)
+            if hold is not None:
+                # An explicit mode wins over a hold. The hold pass is then the only one to write
+                # the heads: a job of its own could send an older mode after them.
+                day_payloads = []
+                self._begin_return_locked(hold, "superseded", self._wall_now())
             self._reconcile.reset_room(room.room_id)
             if mode == "schedule" and day_payloads:
                 self._schedule_jobs[room.room_id] += 1
+        if hold is not None:
+            self._run_holds(self._now(), self._wall_now())
         self.republish()
 
         if mode == "schedule" and day_payloads:
             self._spawn_job(
-                f"mode-{room.room_id}",
+                "mode",
+                room.room_id,
                 self._run_schedule_job,
                 action,
                 room.room_id,
@@ -1945,7 +2096,8 @@ class RoomCoordinator:
             return
 
         self._spawn_job(
-            f"mode-{room.room_id}",
+            "mode",
+            room.room_id,
             self._run_pause_or_mode_job,
             action,
             room.room_id,
@@ -1955,6 +2107,7 @@ class RoomCoordinator:
             hold_setpoint,
             prog_mode,
             transaction,
+            hold is None,
         )
 
     def _run_pause_or_mode_job(
@@ -1967,10 +2120,13 @@ class RoomCoordinator:
         hold_setpoint: float | None,
         prog_mode: str,
         transaction: Any,
+        write: bool = True,
     ) -> None:
         want_schedule = mode == "schedule"
 
         def _write_head(dev: DanfossDevice) -> None:
+            if not write:
+                return  # the hold pass writes, this job only waits for the answer
             out: dict[str, Any] = {"programming_operation_mode": prog_mode}
             if hold_setpoint is not None:
                 out["occupied_heating_setpoint"] = float(hold_setpoint)
@@ -1993,6 +2149,7 @@ class RoomCoordinator:
                 lambda cur: (
                     f"reported schedule_active={cur.schedule_active}, setpoint={cur.setpoint}"
                 ),
+                require_fresh=not write,
             )
 
         heads = run_head_write_loop(
@@ -2045,6 +2202,9 @@ class RoomCoordinator:
             )
             return
 
+        if "preheat" in cleaned and self._refuse_while_held(_SETTINGS_ACTION, room, transaction):
+            return
+
         self._capture_baselines(present)
         with self._lock:
             updated_room = self._store.update_desired(room.room_id, cleaned)
@@ -2052,7 +2212,8 @@ class RoomCoordinator:
         self.republish()
 
         self._spawn_job(
-            f"settings-{room.room_id}",
+            "settings",
+            room.room_id,
             self._run_settings_job,
             updated_room,
             cleaned,
@@ -2183,7 +2344,8 @@ class RoomCoordinator:
         )
         self._capture_baselines(members)
         self._spawn_job(
-            f"apply-defaults-{room.room_id}",
+            "apply-defaults",
+            room.room_id,
             self._run_settings_job,
             room,
             cleaned,
@@ -2191,6 +2353,270 @@ class RoomCoordinator:
             [],
             None,
             _APPLY_DEFAULTS_ACTION,
+        )
+
+    # --- bounded holds (``docs/room-hold.md``) ---------------------------------------------------
+
+    def _check_not_held(self, room_ids: Iterable[str]) -> None:
+        for rid in room_ids:
+            hold = self._store.open_hold(rid)
+            if hold is not None:
+                raise RoomStoreError(
+                    f"room {rid!r} has an open hold ({hold.hold_id}, {hold.state}): release it "
+                    "(room/release-hold) and wait until it is closed (nothing was changed)"
+                )
+
+    def _refuse_while_held(self, action: str, room: CoordinatorRoom, transaction: Any) -> bool:
+        try:
+            with self._lock:
+                self._check_not_held([room.room_id])
+        except RoomStoreError as err:
+            self._respond(
+                action, {"status": "error", "error": str(err), "job_status": "failed"}, transaction
+            )
+            return True
+        return False
+
+    def _room_busy(self, room_id: str) -> bool:
+        """A write job is running (or about to start) for ``room_id``. Caller holds the lock."""
+        return any(
+            rid == room_id and (t.ident is None or t.is_alive())
+            for t, rid in self._room_jobs.items()
+        )
+
+    def _apply_hold(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Check and store a hold; the pass that follows writes the heads. Caller holds the lock."""
+        hold_id = payload.get("hold_id")
+        if not isinstance(hold_id, str) or not hold_id.strip():
+            raise RoomStoreError("hold_id is required (a unique text)")
+        hold_id = hold_id.strip()
+        room = self._store.get(_extract_room_id(payload))
+        wall = self._wall_now()
+        end_raw = payload.get("end")
+        if not isinstance(end_raw, str):
+            raise RoomStoreError("end is required (ISO-8601 with a UTC offset)")
+        end = parse_iso_datetime(end_raw.strip())
+        if end.tzinfo is None:
+            raise RoomStoreError("end needs a UTC offset, e.g. 2027-01-12T18:00:00+01:00")
+        value = payload.get("setpoint")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 100:
+            raise RoomStoreError("setpoint must be a number (°C)")
+
+        known = self._store.find_hold(hold_id)
+        if known is not None:
+            same = (
+                known.room_id == room.room_id
+                and known.setpoint == float(value)
+                and parse_iso_datetime(known.end) == end
+            )
+            if not same:
+                raise RoomStoreError(f"hold {hold_id!r} already exists with another content")
+            return {"hold": known.to_dict(), "duplicate": True}
+
+        if not self._enable_holds:
+            raise _RequestClosed("room/hold is closed (closed by default; set enable_holds)")
+        if room.room_id not in self._armed_rooms:
+            raise _RequestClosed(f"room {room.room_id!r} is not armed (closed by default)")
+        if end <= wall:
+            raise RoomStoreError("end is already past")
+        if (end - wall).total_seconds() > self._hold_max_duration_s:
+            raise RoomStoreError(f"a hold lasts at most {self._hold_max_duration_s:g} s")
+        self._check_not_held([room.room_id])
+        if self._room_busy(room.room_id):
+            raise RoomStoreError("a write is still running for this room: try again later")
+        mode = str(room.desired.get("mode") or "schedule").strip().lower()
+        if mode != "schedule":
+            raise RoomStoreError(f"the room is in {mode} mode: a hold needs a room on its schedule")
+        if not (room.schedule or {}).get("days"):
+            raise RoomStoreError("no schedule is stored for this room: nothing to go back to")
+        members = [self._for_hold(dev) for dev in self._members_of(room.members)]
+        if not members or len(members) != len(room.members):
+            raise RoomStoreError("not every head of the room is reported by the bridge")
+        for dev in members:
+            if not dev.online:
+                raise RoomStoreError(f"head {dev.name!r} is offline")
+            if dev.schedule_active is not True:
+                raise RoomStoreError(f"head {dev.name!r} does not report that it is on schedule")
+        try:
+            setpoint = validate_setpoint(value, members)
+        except SetpointValidationError as err:
+            raise RoomStoreError(str(err)) from err
+
+        hold = RoomHold(
+            hold_id=hold_id,
+            room_id=room.room_id,
+            setpoint=setpoint,
+            start=wall.isoformat(timespec="seconds"),
+            end=end.isoformat(),
+            members=room.members,
+            heads={normalize_address(a): "pose" for a in room.members},
+        )
+        self._store.add_hold(hold)
+        _LOGGER.info(
+            "room coordinator: hold %s, room %s at %s until %s",
+            hold_id,
+            room.room_id,
+            setpoint,
+            hold.end,
+        )
+        return {"hold": hold.to_dict()}
+
+    def _apply_release_hold(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """End a hold; repeating it changes nothing. Caller holds the lock."""
+        hold_id = str(payload.get("hold_id") or "").strip()
+        if not hold_id:
+            raise RoomStoreError("hold_id is required")
+        hold = self._store.find_hold(hold_id)
+        if hold is None:
+            return {"hold_id": hold_id, "known": False}
+        wall = self._wall_now()
+        if payload.get("abandon") is True and hold.state != "closed":
+            _LOGGER.warning("room coordinator: hold %s abandoned, heads %s", hold_id, hold.heads)
+            hold = self._close_hold_locked(hold, "abandoned", wall)
+        elif hold.state == "active":
+            hold = self._begin_return_locked(hold, "released", wall)
+        return {"hold_id": hold_id, "known": True, "hold": hold.to_dict()}
+
+    def _save_holds_locked(self, holds: Iterable[RoomHold], drop: Iterable[str] = ()) -> None:
+        """Record progress. A full disk must not stop a return: it only costs a repeated one."""
+        try:
+            self._store.update_holds(holds, drop=drop)
+        except OSError:
+            _LOGGER.exception("room coordinator: hold progress not saved")
+
+    def _begin_return_locked(self, hold: RoomHold, reason: str, wall: datetime) -> RoomHold:
+        """Owe every head of an open hold what must apply now. Caller holds the lock."""
+        room = self._store.get(hold.room_id)
+        if str(room.desired.get("mode") or "schedule").strip().lower() == "schedule":
+            try:
+                room = self._store.update_desired(
+                    hold.room_id, {"mode": "schedule"}, remove_keys=("setpoint",)
+                )
+            except OSError:
+                _LOGGER.exception("room coordinator: room %s not saved", hold.room_id)
+                room = self._store.get(hold.room_id)
+        hold = replace(
+            hold,
+            state="returning",
+            reason=hold.reason if hold.state == "returning" else reason,
+            target=return_target(room),
+            returning_since=hold.returning_since or wall.isoformat(timespec="seconds"),
+            heads=dict.fromkeys(hold.heads, "owed"),
+        )
+        self._holds.restart_heads(hold.hold_id)
+        self._save_holds_locked([hold])
+        _LOGGER.info("room coordinator: hold %s, heads to return (%s)", hold.hold_id, reason)
+        return hold
+
+    def _close_hold_locked(self, hold: RoomHold, reason: str, wall: datetime) -> RoomHold:
+        hold = replace(
+            hold, state="closed", reason=reason, closed_at=wall.isoformat(timespec="seconds")
+        )
+        self._holds.forget(hold.hold_id)
+        self._hold_warned.discard(hold.hold_id)
+        self._reconcile.reset_room(hold.room_id)
+        self._save_holds_locked([hold])
+        _LOGGER.info("room coordinator: hold %s closed (%s)", hold.hold_id, reason)
+        return hold
+
+    def _run_holds(self, mono: float, wall: datetime) -> None:
+        """One pass over the holds: decide, save, then write. Never raises."""
+        try:
+            with self._hold_pass:
+                with self._lock:
+                    writes = self._plan_holds_locked(mono, wall)
+                for write in writes:
+                    if write.read:
+                        self._request_head_state(write.dev)
+                    for payload in write.payloads:
+                        self._publish_payload(write.dev, payload)
+        except Exception:
+            _LOGGER.exception("room coordinator: hold pass failed, next try at the next tick")
+
+    def _hold_blocked_locked(self, hold: RoomHold, armed_rooms: frozenset[str]) -> str | None:
+        if all(room.room_id != hold.room_id for room in self._store.rooms()):
+            return "room unknown"
+        return None if hold.room_id in armed_rooms else "room not armed"
+
+    def _note_held_locked(self, addr: str, dev: DanfossDevice) -> None:
+        for hold in self._store.holds():
+            updated = self._holds.note_report(
+                hold, addr, self._for_hold(dev), self._state_seq.get(addr, 0)
+            )
+            if updated is not None:
+                self._save_holds_locked([updated])
+
+    def _plan_holds_locked(self, mono: float, wall: datetime) -> list[HeadWrite]:
+        writes: list[HeadWrite] = []
+        generation = self._transport_generation()
+        if generation != self._hold_generation or self._transport_connected() is False:
+            # Before anything is judged: states replayed by the broker are not answers.
+            self._hold_generation = generation
+            self._holds.link_restored()
+        budget = HOLD_HEADS_PER_PASS
+        expired = [h.hold_id for h in self._store.holds() if is_expired(h, wall)]
+        if expired:
+            self._save_holds_locked([], drop=expired)
+        for hold in sorted(self._store.holds(), key=return_first):
+            if hold.state == "closed":
+                continue
+            try:
+                planned = self._plan_hold_locked(hold, mono, wall, budget)
+            except Exception:
+                # One broken hold must not keep the other rooms from their return.
+                _LOGGER.exception("room coordinator: hold %s not followed", hold.hold_id)
+                continue
+            writes.extend(planned)
+            budget -= sum(1 for w in planned if not w.read)
+        return writes
+
+    def _plan_hold_locked(
+        self, hold: RoomHold, mono: float, wall: datetime, budget: int
+    ) -> list[HeadWrite]:
+        if self._hold_blocked_locked(hold, self._armed_rooms) != "room unknown":
+            reason = (
+                self._holds.end_reason(hold, now=mono, wall=wall, enabled=self._enable_holds)
+                if hold.state == "active"
+                else ""
+            )
+            if reason:
+                hold = self._begin_return_locked(hold, reason, wall)
+        overdue = self._holds.is_overdue(hold, now=mono, wall=wall)
+        blocked = self._hold_blocked_locked(hold, self._armed_rooms)
+        if (overdue or blocked) and hold.hold_id not in self._hold_warned:
+            self._hold_warned.add(hold.hold_id)
+            _LOGGER.warning(
+                "room coordinator: hold %s (%s), room %s: %s, heads %s",
+                hold.hold_id,
+                hold.state,
+                hold.room_id,
+                blocked or "not back yet",
+                hold.heads,
+            )
+        if blocked or self._transport_connected() is False:
+            return []
+        updated, planned = self._holds.evaluate(
+            hold,
+            self._store.get(hold.room_id),
+            {a: self._for_hold(d) for a, d in self._fleet.items()},
+            self._state_seq,
+            now=mono,
+            wall=wall,
+            budget=budget,
+        )
+        if updated is not hold:
+            self._save_holds_locked([updated])
+        if updated.state == "returning" and set(updated.heads.values()) <= {"returned"}:
+            self._close_hold_locked(updated, updated.reason, wall)
+        return planned
+
+    def _request_head_state(self, dev: DanfossDevice) -> None:
+        with self._lock:
+            friendly = self._addr_to_friendly.get(normalize_address(dev.id), dev.name)
+        self._tx.publish(
+            f"{self._source}/{friendly}/get",
+            json.dumps({"programming_operation_mode": "", "occupied_heating_setpoint": ""}),
+            retain=False,
         )
 
     # --- Stage 7: holidays ---------------------------------------------------------------------
@@ -2292,6 +2718,8 @@ class RoomCoordinator:
         """Hold ``room`` at the holiday ``temperature``. Caller holds the lock."""
         self._store.update_desired(room.room_id, {"mode": "holiday", "setpoint": temperature})
         self._reconcile.reset_room(room.room_id)
+        if self._store.open_hold(room.room_id) is not None:
+            return []  # the return of the hold takes the heads to the holiday
         writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
         for dev in self._members_of(room.members):
             if dev.online:
@@ -2323,6 +2751,8 @@ class RoomCoordinator:
         preheat = bool(room.desired.get("preheat", False))
         self._store.update_desired(room_id, {"mode": "schedule"}, remove_keys=("setpoint",))
         self._reconcile.reset_room(room_id)
+        if self._store.open_hold(room_id) is not None:
+            return []  # the return of the hold takes the heads back to the schedule
 
         day_payloads: list[dict[str, Any]] = []
         if not self._mode_change_keeps_schedule and isinstance(room.schedule, Mapping):
@@ -2363,10 +2793,13 @@ class RoomCoordinator:
             reply = {"status": "error", "error": str(err)}
         else:
             reply = {"status": "ok", **data}
+            if action in _HOLD_ACTIONS:
+                self._run_holds(self._now(), self._wall_now())
             if (
                 action == "refresh"
                 or action in _ROOM_STORE_ACTIONS
                 or action.startswith("holiday/")
+                or action in _HOLD_ACTIONS
             ):
                 self.republish(force=action == "refresh")
         if transaction is not None:
@@ -2394,7 +2827,12 @@ class RoomCoordinator:
             if action == "room/rename":
                 room = self._store.rename(_extract_room_id(payload), str(payload.get("name") or ""))
                 return {"room": room.to_dict()}
+            if action == _HOLD_ACTION:
+                return self._apply_hold(payload)
+            if action == _RELEASE_HOLD_ACTION:
+                return self._apply_release_hold(payload)
             if action == "room/set-members":
+                self._check_not_held([_extract_room_id(payload)])
                 room = self._store.set_members(
                     _extract_room_id(payload), payload.get("members") or []
                 )
@@ -2415,6 +2853,7 @@ class RoomCoordinator:
                 return result
             if action == "room/delete":
                 rid = _extract_room_id(payload)
+                self._check_not_held([rid])
                 self._store.delete(rid)
                 self._telemetry.drop_room(rid)
                 self._reconcile.reset_room(rid)
@@ -2544,6 +2983,7 @@ class RoomCoordinator:
                 f"room(s) {', '.join(on_holiday)} are in a running holiday: cancel the holiday "
                 "(holiday/cancel) or wait for its end before disarming (nothing was disarmed)"
             )
+        self._check_not_held(room_ids)
         removed = self._store.disarm(room_ids)
         if removed:
             self._state_cv.notify_all()  # a job waiting on a confirmation stops at once
@@ -2698,6 +3138,8 @@ class CoordinatorConfig:
     reconcile_drift: bool = False
     feed_load_mean: bool = False
     enable_holidays: bool = False
+    enable_holds: bool = False
+    hold_max_duration_s: float = DEFAULT_HOLD_MAX_DURATION_S
     propagate_window_open: bool = False
     window_open_max_duration_s: float = WINDOW_OPEN_MAX_DURATION_S
     # Reads (``/get``) heads that may have restarted; never writes. Off by default.
@@ -2776,7 +3218,7 @@ def load_coordinator_config(
             return env_val
         return default
 
-    return CoordinatorConfig(
+    config = CoordinatorConfig(
         mqtt_host=str(_pick("mqtt_host", "mqtt_host", "DANFOSS_MQTT_HOST", "localhost")),
         mqtt_port=int(_pick("mqtt_port", "mqtt_port", "DANFOSS_MQTT_PORT", 1883)),
         mqtt_username=_pick("mqtt_username", "mqtt_username", "DANFOSS_MQTT_USERNAME", None),
@@ -2856,6 +3298,17 @@ def load_coordinator_config(
         ),
         enable_holidays=_parse_bool(
             _pick("enable_holidays", "enable_holidays", "DANFOSS_ENABLE_HOLIDAYS", False)
+        ),
+        enable_holds=_parse_bool(
+            _pick("enable_holds", "enable_holds", "DANFOSS_ENABLE_HOLDS", False)
+        ),
+        hold_max_duration_s=float(
+            _pick(
+                "hold_max_duration_s",
+                "hold_max_duration_s",
+                "DANFOSS_HOLD_MAX_DURATION_S",
+                DEFAULT_HOLD_MAX_DURATION_S,
+            )
         ),
         propagate_window_open=_parse_bool(
             _pick(
@@ -2961,6 +3414,9 @@ def load_coordinator_config(
         ),
         relay_drive_settings=_load_drive_settings(_pick),
     )
+    if config.enable_holds and config.tick_interval_s <= 0:
+        raise ValueError("enable_holds needs a tick (tick_interval_s): it ends the holds")
+    return config
 
 
 _DRIVE_NUMBER_OPTIONS: tuple[tuple[str, type], ...] = (
@@ -3059,6 +3515,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--enable-holidays", dest="enable_holidays", action="store_true", default=None
     )
     parser.add_argument(
+        "--enable-holds",
+        dest="enable_holds",
+        action="store_true",
+        default=None,
+        help="accept room/hold requests (closed by default, see docs/room-hold.md)",
+    )
+    parser.add_argument(
+        "--hold-max-duration-s", dest="hold_max_duration_s", type=float, default=None
+    )
+    parser.add_argument(
         "--propagate-window-open", dest="propagate_window_open", action="store_true", default=None
     )
     parser.add_argument(
@@ -3137,6 +3603,8 @@ def run_coordinator(
         reconcile_drift=config.reconcile_drift,
         feed_load_mean=config.feed_load_mean,
         enable_holidays=config.enable_holidays,
+        enable_holds=config.enable_holds,
+        hold_max_duration_s=config.hold_max_duration_s,
         propagate_window_open=config.propagate_window_open,
         window_open_max_duration_s=config.window_open_max_duration_s,
         detect_schedule_loss=config.detect_schedule_loss,

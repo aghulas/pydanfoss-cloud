@@ -24,10 +24,13 @@ effective armed set is that option **union** this set; deleting a room drops its
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import secrets
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -185,6 +188,81 @@ class CoordinatorHoliday:
         )
 
 
+def _date_or(value: Any, fallback: str) -> str:
+    try:
+        datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return fallback
+    return str(value)
+
+
+@dataclass(frozen=True)
+class RoomHold:
+    """One bounded hold of a room (``docs/room-hold.md``), kept until its end is well past.
+
+    - ``state``: ``active``, then ``returning`` (heads owed their return), then ``closed``.
+    - ``heads``: normalized address -> ``pose`` / ``held`` / ``failed`` / ``replaced``,
+      then ``owed`` / ``returned``.
+    - ``target``: what the heads are being returned to, so that a change is seen after a restart.
+    """
+
+    hold_id: str
+    room_id: str
+    setpoint: float
+    start: str
+    end: str
+    members: tuple[str, ...]
+    heads: dict[str, str]
+    state: str = "active"
+    reason: str = ""
+    target: str = ""
+    returning_since: str | None = None
+    closed_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "members": list(self.members)}
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> RoomHold:
+        try:
+            members = tuple(str(m) for m in raw["members"])
+            state = str(raw["state"])
+            if state not in ("active", "returning", "closed"):
+                raise ValueError(f"unknown state {state!r}")
+            start, end = str(raw["start"]), str(raw["end"])
+            datetime.fromisoformat(start)
+            datetime.fromisoformat(end)
+            stored = raw.get("heads")
+            phases = stored if isinstance(stored, Mapping) else {}
+            # Anything unreadable falls on the safe side: written again, returned again.
+            fallback, allowed = {
+                "active": ("pose", {"held", "failed", "replaced"}),
+                "returning": ("owed", {"returned"}),
+                "closed": ("owed", {"returned"}),
+            }[state]
+            return cls(
+                hold_id=str(raw["hold_id"]),
+                room_id=str(raw["room_id"]),
+                setpoint=float(raw["setpoint"]),
+                start=start,
+                end=end,
+                members=members,
+                heads={
+                    a: phases[a] if phases.get(a) in allowed else fallback
+                    for a in map(normalize_address, members)
+                },
+                state=state,
+                reason=str(raw.get("reason") or ""),
+                target=str(raw.get("target") or ""),
+                returning_since=_date_or(raw.get("returning_since"), end)
+                if state == "returning"
+                else raw.get("returning_since"),
+                closed_at=_date_or(raw.get("closed_at"), end) if state == "closed" else None,
+            )
+        except (KeyError, TypeError, ValueError) as err:
+            raise RoomStoreError(f"invalid stored hold: {err}") from err
+
+
 class RoomStore:
     """In-memory room & holiday map backed by a JSON file. All mutators persist on success.
 
@@ -196,6 +274,7 @@ class RoomStore:
         self._rooms: dict[str, CoordinatorRoom] = {}
         self._holidays: dict[str, CoordinatorHoliday] = {}
         self._armed: set[str] = set()
+        self._holds: dict[str, RoomHold] = {}
 
     # --- persistence ---------------------------------------------------------------------------
 
@@ -204,6 +283,7 @@ class RoomStore:
         self._rooms = {}
         self._holidays = {}
         self._armed = set()
+        self._holds = {}
         if self._path is None or not self._path.exists():
             return self
         raw = self._path.read_text(encoding="utf-8").strip()
@@ -220,6 +300,11 @@ class RoomStore:
             if isinstance(entry, Mapping):
                 hol = CoordinatorHoliday.from_dict(entry)
                 self._holidays[hol.holiday_id] = hol
+        holds = data.get("holds", []) if isinstance(data, Mapping) else []
+        for entry in holds:
+            if isinstance(entry, Mapping):
+                hold = RoomHold.from_dict(entry)
+                self._holds[hold.hold_id] = hold
         armed = data.get("armed_rooms", []) if isinstance(data, Mapping) else []
         if isinstance(armed, list):
             # An arming whose room is gone (file edited by hand) is dropped, never kept dangling.
@@ -239,9 +324,24 @@ class RoomStore:
             payload["holidays"] = [h.to_dict() for h in self._holidays.values()]
         if self._armed:
             payload["armed_rooms"] = sorted(self._armed)
+        if self._holds:
+            payload["holds"] = [h.to_dict() for h in self._holds.values()]
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2, sort_keys=True))
+            if self._holds:
+                # A return owed to a head must survive a power cut right after the first write.
+                handle.flush()
+                os.fsync(handle.fileno())
         tmp.replace(self._path)
+        if self._holds:
+            # The renaming too. Not every system can sync a folder: the file itself is safe.
+            with contextlib.suppress(OSError):
+                folder = os.open(self._path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(folder)
+                finally:
+                    os.close(folder)
 
     # --- reads ---------------------------------------------------------------------------------
 
@@ -481,6 +581,37 @@ class RoomStore:
     def delete_holiday(self, holiday_id: str) -> None:
         self.get_holiday(holiday_id)  # raise if unknown
         del self._holidays[holiday_id]
+        self.save()
+
+    # --- holds (``docs/room-hold.md``) ----------------------------------------------------------
+
+    def holds(self) -> list[RoomHold]:
+        return list(self._holds.values())
+
+    def find_hold(self, hold_id: str) -> RoomHold | None:
+        return self._holds.get(hold_id)
+
+    def open_hold(self, room_id: str) -> RoomHold | None:
+        """The hold that is active on ``room_id`` or still owes it a return."""
+        return next(
+            (h for h in self._holds.values() if h.room_id == room_id and h.state != "closed"), None
+        )
+
+    def add_hold(self, hold: RoomHold) -> None:
+        """Store a new hold; without a safe copy on disk it is refused and forgotten."""
+        self._holds[hold.hold_id] = hold
+        try:
+            self.save()
+        except OSError as err:
+            del self._holds[hold.hold_id]
+            raise RoomStoreError(f"the hold cannot be stored: {err}") from err
+
+    def update_holds(self, holds: Iterable[RoomHold], *, drop: Iterable[str] = ()) -> None:
+        """Record the progress of known holds and drop expired ones, in one write."""
+        for hold in holds:
+            self._holds[hold.hold_id] = hold
+        for hold_id in drop:
+            self._holds.pop(hold_id, None)
         self.save()
 
     # --- helpers -------------------------------------------------------------------------------
