@@ -78,8 +78,8 @@ hold, `set-setpoint` reaches the heads but is not kept after it; during the retu
 too. A holiday that starts during a hold applies at its end.
 
 Once a hold is closed, the room is back in the hands of the other functions, with their own
-limits. In particular the end of a holiday is sent only once: a head that misses it is corrected
-only by `reconcile_drift`.
+limits. The start and the end of a holiday are repeated until each head is read back, in the same way
+as a return ([`holiday-transitions.md`](holiday-transitions.md)).
 
 At most four heads are written per pass, returns first; the others wait for the next pass.
 

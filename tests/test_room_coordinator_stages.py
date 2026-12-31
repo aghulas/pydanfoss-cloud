@@ -689,7 +689,10 @@ def test_stage7_holiday_edges_and_missed_edge_on_restart() -> None:
     tx2.inject("zigbee2mqtt/bridge/devices", [_desc("head_a", "0xA")])
     assert store.get_holiday("h1").active is False
     assert store.get("r1").desired["mode"] == "schedule"
-    assert any(b == {"programming_operation_mode": "schedule"} for _t, b in tx2.sets())
+    assert tx2.sets()[-1][1] == {
+        "occupied_heating_setpoint_scheduled": 17.0,  # a Friday, not in the stored week
+        "programming_operation_mode": "schedule",
+    }
 
 
 def test_stage7_open_window_propagation_anti_loop_and_expiry() -> None:

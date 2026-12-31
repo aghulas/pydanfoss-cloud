@@ -28,11 +28,11 @@ import contextlib
 import json
 import os
 import secrets
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 STORE_VERSION = 1
 
@@ -223,7 +223,7 @@ class RoomHold:
         return {**asdict(self), "members": list(self.members)}
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> RoomHold:
+    def from_dict(cls, raw: Mapping[str, Any]) -> Self:
         try:
             members = tuple(str(m) for m in raw["members"])
             state = str(raw["state"])
@@ -263,6 +263,32 @@ class RoomHold:
             raise RoomStoreError(f"invalid stored hold: {err}") from err
 
 
+class RoomTransition(RoomHold):
+    """A holiday edge that some heads of a room still owe (``docs/holiday-transitions.md``).
+
+    Followed like the return of a hold, but it refuses no request: it brings the heads to
+    ``room.desired``, whatever that becomes. At most one per room; ``hold_id`` derives from it.
+    """
+
+    @classmethod
+    def begin(
+        cls, room: CoordinatorRoom, *, leaving: float, target: str, since: str
+    ) -> RoomTransition:
+        """Every head of ``room`` is owed ``target``; ``leaving`` is the setpoint they come from."""
+        return cls(
+            hold_id=f"holiday:{room.room_id}",
+            room_id=room.room_id,
+            setpoint=leaving,
+            start=since,
+            end=since,
+            members=room.members,
+            heads={normalize_address(a): "owed" for a in room.members},
+            state="returning",
+            target=target,
+            returning_since=since,
+        )
+
+
 class RoomStore:
     """In-memory room & holiday map backed by a JSON file. All mutators persist on success.
 
@@ -275,6 +301,9 @@ class RoomStore:
         self._holidays: dict[str, CoordinatorHoliday] = {}
         self._armed: set[str] = set()
         self._holds: dict[str, RoomHold] = {}
+        self._transitions: dict[str, RoomTransition] = {}  # by room
+        self._batching = False
+        self._unsaved = False
 
     # --- persistence ---------------------------------------------------------------------------
 
@@ -284,6 +313,7 @@ class RoomStore:
         self._holidays = {}
         self._armed = set()
         self._holds = {}
+        self._transitions = {}
         if self._path is None or not self._path.exists():
             return self
         raw = self._path.read_text(encoding="utf-8").strip()
@@ -305,14 +335,49 @@ class RoomStore:
             if isinstance(entry, Mapping):
                 hold = RoomHold.from_dict(entry)
                 self._holds[hold.hold_id] = hold
+        transitions = data.get("transitions", []) if isinstance(data, Mapping) else []
+        for entry in transitions:
+            if isinstance(entry, Mapping):
+                owed = RoomTransition.from_dict({**entry, "state": "returning"})
+                if owed.room_id in self._rooms:
+                    self._transitions[owed.room_id] = owed
         armed = data.get("armed_rooms", []) if isinstance(data, Mapping) else []
         if isinstance(armed, list):
             # An arming whose room is gone (file edited by hand) is dropped, never kept dangling.
             self._armed = {str(r).strip() for r in armed if str(r).strip() in self._rooms}
         return self
 
+    @contextlib.contextmanager
+    def batch(self, *, undo: bool) -> Iterator[None]:
+        """Save the changes made inside in one write: a power cut leaves all of them, or none.
+
+        With ``undo``, a failure (the write included) also takes them back in memory. Not nested.
+        """
+        if self._batching:
+            raise RuntimeError("a batch is already open")
+        names = ("_rooms", "_holidays", "_armed", "_holds", "_transitions")
+        before = {name: getattr(self, name).copy() for name in names} if undo else {}
+        self._batching, self._unsaved = True, False
+        try:
+            try:
+                yield
+            finally:
+                self._batching = False
+            if self._unsaved:
+                self.save()
+        except BaseException:
+            for name, value in before.items():
+                setattr(self, name, value)
+            raise
+
     def save(self) -> None:
         """Atomically write the store to disk (no-op when no path was configured)."""
+        if self._batching:
+            self._unsaved = True
+            return
+        self._write()
+
+    def _write(self) -> None:
         if self._path is None:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -326,15 +391,18 @@ class RoomStore:
             payload["armed_rooms"] = sorted(self._armed)
         if self._holds:
             payload["holds"] = [h.to_dict() for h in self._holds.values()]
+        if self._transitions:
+            payload["transitions"] = [t.to_dict() for t in self._transitions.values()]
+        owes = bool(self._holds or self._transitions)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, indent=2, sort_keys=True))
-            if self._holds:
+            if owes:
                 # A return owed to a head must survive a power cut right after the first write.
                 handle.flush()
                 os.fsync(handle.fileno())
         tmp.replace(self._path)
-        if self._holds:
+        if owes:
             # The renaming too. Not every system can sync a folder: the file itself is safe.
             with contextlib.suppress(OSError):
                 folder = os.open(self._path.parent, os.O_RDONLY)
@@ -481,6 +549,7 @@ class RoomStore:
         self.get(room_id)  # raise if unknown
         del self._rooms[room_id]
         self._armed.discard(room_id)
+        self._transitions.pop(room_id, None)
         self.save()
 
     # --- runtime arming -------------------------------------------------------------------------
@@ -598,12 +667,18 @@ class RoomStore:
         )
 
     def add_hold(self, hold: RoomHold) -> None:
-        """Store a new hold; without a safe copy on disk it is refused and forgotten."""
+        """Store a new hold; without a safe copy on disk it is refused and forgotten.
+
+        It takes over a holiday edge still owed: it will owe every head of the room its return.
+        """
         self._holds[hold.hold_id] = hold
+        owed = self._transitions.pop(hold.room_id, None)
         try:
             self.save()
         except OSError as err:
             del self._holds[hold.hold_id]
+            if owed is not None:
+                self._transitions[hold.room_id] = owed
             raise RoomStoreError(f"the hold cannot be stored: {err}") from err
 
     def update_holds(self, holds: Iterable[RoomHold], *, drop: Iterable[str] = ()) -> None:
@@ -613,6 +688,28 @@ class RoomStore:
         for hold_id in drop:
             self._holds.pop(hold_id, None)
         self.save()
+
+    # --- holiday edges still owed (``docs/holiday-transitions.md``) ------------------------------
+
+    def transitions(self) -> list[RoomTransition]:
+        return list(self._transitions.values())
+
+    def transition(self, room_id: str) -> RoomTransition | None:
+        return self._transitions.get(room_id)
+
+    def begin_transition(self, transition: RoomTransition, room: CoordinatorRoom) -> None:
+        """Record what ``room`` must become together with the heads that owe it, in one write."""
+        self._rooms[room.room_id] = room
+        self._transitions[room.room_id] = transition
+        self.save()
+
+    def update_transition(self, transition: RoomTransition) -> None:
+        self._transitions[transition.room_id] = transition
+        self.save()
+
+    def drop_transition(self, room_id: str) -> None:
+        if self._transitions.pop(room_id, None) is not None:
+            self.save()
 
     # --- helpers -------------------------------------------------------------------------------
 

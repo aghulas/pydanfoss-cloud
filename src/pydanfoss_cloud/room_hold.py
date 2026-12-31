@@ -10,13 +10,15 @@ must apply underneath, and a return simply brings each head back to it.
 
 from __future__ import annotations
 
+import json
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 from .decode import DanfossDevice
-from .room_store import CoordinatorRoom, RoomHold, normalize_address
+from .room_store import CoordinatorRoom, RoomHold, RoomTransition, normalize_address
 from .room_view import expected_scheduled_setpoint, within_schedule_transition_grace
 from .write_job import (
     ScheduleWriteValidationError,
@@ -46,12 +48,23 @@ def without_held_keys(room: CoordinatorRoom) -> CoordinatorRoom:
     return replace(room, desired={k: v for k, v in room.desired.items() if k not in HELD_KEYS})
 
 
+_H = TypeVar("_H", RoomHold, RoomTransition)
+
+
 def return_target(room: CoordinatorRoom) -> str:
     """What the room must go back to, as a comparable text stored with the hold."""
     mode = str(room.desired.get("mode") or "schedule").strip().lower()
     if mode == "schedule":
         return "schedule+preheat" if room.desired.get("preheat") else "schedule"
     return f"{mode}@{room.desired.get('setpoint')}"
+
+
+def transition_target(room: CoordinatorRoom) -> str:
+    """Like :func:`return_target`, plus what a request can change while heads are still owed."""
+    if str(room.desired.get("mode") or "schedule").strip().lower() != "schedule":
+        return return_target(room)
+    week = zlib.crc32(json.dumps(room.schedule, sort_keys=True, default=str).encode())
+    return f"{return_target(room)}@{room.desired.get('setpoint')}#{week:08x}"
 
 
 @dataclass
@@ -151,11 +164,44 @@ class HoldTracker:
             return None
         return replace(hold, heads={**hold.heads, addr: "held"})
 
+    def note_request_write(self, hold_id: str, addr: str, seq: int, now: float) -> None:
+        """The job of a request wrote this head: that is its first write, to be proved like ours."""
+        self._runs[hold_id, addr] = _HeadRun(
+            since=now,
+            attempts=1,
+            next_at=now + HOLD_RETRY_DELAYS_S[0],
+            sent_at=now,
+            sent_seq=seq,
+        )
+
+    def note_transition_report(
+        self,
+        transition: RoomTransition,
+        room: CoordinatorRoom,
+        addr: str,
+        dev: DanfossDevice,
+        seq: int,
+        wall: datetime,
+    ) -> None:
+        """Judge a report as it arrives, whatever comes before the next pass.
+
+        One that does not match after the read: ask again. Requests stay allowed meanwhile, and
+        Zigbee2MQTT may show a write of theirs that was lost.
+        """
+        run = self._runs.get((transition.hold_id, addr))
+        if (
+            run is not None
+            and run.get_seq is not None
+            and seq > run.get_seq
+            and not self._returned(transition, room, dev, run, wall)
+        ):
+            run.get_seq = run.get_at = None
+
     # --- one pass over a hold ------------------------------------------------------------------
 
     def evaluate(
         self,
-        hold: RoomHold,
+        hold: _H,
         room: CoordinatorRoom,
         fleet: Mapping[str, DanfossDevice],
         seqs: Mapping[str, int],
@@ -163,11 +209,17 @@ class HoldTracker:
         now: float,
         wall: datetime,
         budget: int,
-    ) -> tuple[RoomHold, list[HeadWrite]]:
+    ) -> tuple[_H, list[HeadWrite]]:
         """Follow the heads of ``hold``; write at most ``budget`` of them."""
         heads = dict(hold.heads)
         target = hold.target
-        if hold.state == "returning" and target != return_target(room):
+        if isinstance(hold, RoomTransition):
+            if target != transition_target(room):
+                # A later request: the heads still owed get that instead. The others are done, and
+                # the request itself writes them.
+                target = transition_target(room)
+                self.restart_heads(hold.hold_id)
+        elif hold.state == "returning" and target != return_target(room):
             # A holiday or a request changed what must apply: every head is owed the new state.
             target = return_target(room)
             heads = dict.fromkeys(heads, "owed")
@@ -206,7 +258,7 @@ class HoldTracker:
             if not dev.online and now - (run.sent_at or run.since) < HOLD_RETRY_DELAYS_S[-1]:
                 continue  # still tried now and then: the reported availability can be wrong
             payloads = (
-                self._return_payloads(room, wall)
+                self._return_payloads(hold, room, wall)
                 if returning
                 else [
                     {
@@ -251,13 +303,15 @@ class HoldTracker:
         if not return_target(room).startswith("schedule"):
             wanted = room.desired.get("setpoint")
             return dev.schedule_active is False and (
-                not isinstance(wanted, (int, float)) or _close(dev.setpoint, float(wanted))
+                not isinstance(wanted, (int, float))
+                or _close(dev.setpoint, float(wanted))
+                or _close(dev.setpoint, _within_limits(dev, float(wanted)))
             )
         if dev.schedule_active is not True:
             return False
         if dev.preheat is not None and dev.preheat is not bool(room.desired.get("preheat")):
             return False
-        expected = _scheduled(room, wall)
+        expected = _expected(hold, room, wall)
         return (
             expected is None
             or _close(dev.setpoint, expected)
@@ -269,7 +323,9 @@ class HoldTracker:
             )
         )
 
-    def _return_payloads(self, room: CoordinatorRoom, wall: datetime) -> list[dict[str, Any]]:
+    def _return_payloads(
+        self, hold: RoomHold, room: CoordinatorRoom, wall: datetime
+    ) -> list[dict[str, Any]]:
         if not return_target(room).startswith("schedule"):
             out: dict[str, Any] = {}
             wanted = room.desired.get("setpoint")
@@ -288,7 +344,7 @@ class HoldTracker:
             except (TypeError, ValueError, ScheduleWriteValidationError):
                 payloads = []  # the return itself must leave all the same
         last: dict[str, Any] = {}
-        expected = _scheduled(room, wall)
+        expected = _expected(hold, room, wall)
         if expected is not None:
             last["occupied_heating_setpoint_scheduled"] = expected
         last["programming_operation_mode"] = (
@@ -303,6 +359,25 @@ def _close(reported: float | None, wanted: float) -> bool:
 
 def _holds(dev: DanfossDevice, hold: RoomHold) -> bool:
     return dev.schedule_active is False and _close(dev.setpoint, hold.setpoint)
+
+
+def _within_limits(dev: DanfossDevice, wanted: float) -> float:
+    """What a head can hold of ``wanted``: it never leaves its own limits."""
+    if dev.min_setpoint is not None:
+        wanted = max(wanted, dev.min_setpoint)
+    if dev.max_setpoint is not None:
+        wanted = min(wanted, dev.max_setpoint)
+    return wanted
+
+
+def _expected(hold: RoomHold, room: CoordinatorRoom, wall: datetime) -> float | None:
+    """The setpoint a head on its schedule must show now."""
+    if isinstance(hold, RoomTransition):
+        # ``set-setpoint`` stays allowed: asked since the holiday, it is what the room must show.
+        asked = room.desired.get("setpoint")
+        if isinstance(asked, (int, float)):
+            return float(asked)
+    return _scheduled(room, wall)
 
 
 def _scheduled(room: CoordinatorRoom, wall: datetime) -> float | None:
