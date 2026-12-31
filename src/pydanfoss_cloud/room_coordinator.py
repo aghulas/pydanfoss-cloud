@@ -7,7 +7,8 @@ own prefix** — never inside Zigbee2MQTT's namespace:
 
 - ``<base>/bridge/state`` (retained, last-will ``offline``),
 - ``<base>/bridge/rooms`` (retained): the aggregated room objects + ``desired`` / ``drift`` (§5.1),
-- ``<base>/bridge/holidays`` (retained): coordinator-managed holiday entries (§5.4),
+- ``<base>/bridge/holidays`` (retained): coordinator-managed holiday entries (§5.4); their edges
+  are followed until each head is read back (``docs/holiday-transitions.md``),
 - ``<base>/bridge/heat_demand`` (retained): rooms calling for heat (§5.7),
 - ``<base>/bridge/relay_shadow`` (retained): boiler relay shadow mode, read only
   (:mod:`pydanfoss_cloud.relay_shadow`, ``docs/relay-shadow.md``),
@@ -42,7 +43,7 @@ import signal
 import threading
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -94,6 +95,7 @@ from .room_hold import (
     is_expired,
     return_first,
     return_target,
+    transition_target,
     without_held_keys,
 )
 from .room_store import (
@@ -102,6 +104,7 @@ from .room_store import (
     RoomHold,
     RoomStore,
     RoomStoreError,
+    RoomTransition,
     normalize_address,
 )
 from .room_view import (
@@ -424,6 +427,8 @@ class RoomCoordinator:
         self._hold_generation: int | None = None
         self._hold_pass = threading.RLock()
         self._hold_warned: set[str] = set()
+        # Rooms whose holiday edge was just decided, until it is stored.
+        self._edges_begun: list[str] = []
         self._windows = WindowPropagationTracker(max_duration_s=window_open_max_duration_s)
 
         # Boiler relay SHADOW MODE (read only, on by default: it only reads the local broker). Its
@@ -569,6 +574,7 @@ class RoomCoordinator:
                     joins,
                 )
             self._reconcile_holidays(wall)
+            self._run_holds(self._now(), wall)
         self._was_connected = self._transport_connected()
         self._connect_generation = self._transport_generation()
         self.republish(force=True)
@@ -629,11 +635,11 @@ class RoomCoordinator:
         # and ``max_writes_per_tick`` (which drops the excess) never applies to it.
         self._run_holds(mono, wall)
 
+        if self._enable_holidays and self._reconcile_holidays(wall):
+            self._run_holds(mono, wall)
+
         pending_settings: list[tuple[CoordinatorRoom, list[DanfossDevice]]] = []
         with self._lock:
-            if self._enable_holidays:
-                self._reconcile_holidays(wall)
-
             for room in self._store.rooms():
                 if room.room_id not in self._armed_rooms:
                     continue
@@ -673,8 +679,16 @@ class RoomCoordinator:
                                 k: v for k, v in held.desired.items() if k not in ROOM_SETTING_KEYS
                             },
                         )
+                    owed = self._store.transition(room.room_id)
+                    if owed is not None and not self._transition_blocked_locked(owed):
+                        # Already written by the hold pass, more often.
+                        members_due = [
+                            d for d in members if owed.heads.get(normalize_address(d.id)) != "owed"
+                        ]
+                    else:
+                        members_due = members
                     reconcile_writes.extend(
-                        self._reconcile.evaluate_room(held, members, now=mono, wall_now=wall)
+                        self._reconcile.evaluate_room(held, members_due, now=mono, wall_now=wall)
                     )
                 if self._propagate_window_open:
                     window_writes.extend(self._windows.evaluate_room(room, members, now=mono))
@@ -1008,6 +1022,8 @@ class RoomCoordinator:
 
         if self._enable_holidays:
             self._reconcile_holidays(self._wall_now())
+        if self._store.transitions():
+            self._run_holds(self._now(), self._wall_now())
         self.republish()
 
     def _ingest_state(self, friendly: str, raw: str | bytes) -> None:
@@ -1241,6 +1257,11 @@ class RoomCoordinator:
                 )
                 if open_hold:
                     view["hold_id"] = open_hold.hold_id
+                transition = self._store.transition(room.room_id)
+                if transition is not None:
+                    view["transition"] = self._transition_view_locked(
+                        transition, self._now(), wall_now
+                    )
                 armed_source = self._armed_source(room.room_id)
                 view["armed"] = armed_source is not None
                 view["armed_source"] = armed_source
@@ -1789,13 +1810,18 @@ class RoomCoordinator:
         stored_sched = {"comfort": comfort, "setback": setback, "days": canonical_days}
         self._capture_baselines(present)
         with self._lock:
-            self._store.set_schedule(room.room_id, stored_sched)
             remove_keys = ("setpoint",) if mode == "schedule" else ()
-            self._store.update_desired(
-                room.room_id,
-                {"comfort": comfort, "setback": setback, "mode": mode, "preheat": preheat},
-                remove_keys=remove_keys,
-            )
+            try:
+                with self._edge_batch_locked(undo=True):
+                    self._store.set_schedule(room.room_id, stored_sched)
+                    self._change_mode_locked(
+                        room.room_id,
+                        {"comfort": comfort, "setback": setback, "mode": mode, "preheat": preheat},
+                        remove_keys,
+                    )
+            except OSError as err:
+                self._refuse_not_stored(action, err, transaction)
+                return
             self._reconcile.reset_room(room.room_id)
             self._schedule_jobs[room.room_id] += 1
         self.republish()
@@ -1840,6 +1866,7 @@ class RoomCoordinator:
         def _write_head(dev: DanfossDevice) -> None:
             for p in day_payloads:
                 self._publish_payload(dev, p)
+            self._note_request_write(dev, room_id)
             self._publish_payload(dev, {"programming_operation_mode": prog_mode})
 
         def _confirm_head(dev: DanfossDevice) -> tuple[str, str | None]:
@@ -2065,7 +2092,12 @@ class RoomCoordinator:
 
         self._capture_baselines(present)
         with self._lock:
-            self._store.update_desired(room.room_id, desired_updates, remove_keys=remove_keys)
+            try:
+                with self._edge_batch_locked(undo=True):
+                    self._change_mode_locked(room.room_id, desired_updates, remove_keys)
+            except OSError as err:
+                self._refuse_not_stored(action, err, transaction)
+                return
             hold = self._store.open_hold(room.room_id)
             if hold is not None:
                 # An explicit mode wins over a hold. The hold pass is then the only one to write
@@ -2130,6 +2162,7 @@ class RoomCoordinator:
             out: dict[str, Any] = {"programming_operation_mode": prog_mode}
             if hold_setpoint is not None:
                 out["occupied_heating_setpoint"] = float(hold_setpoint)
+            self._note_request_write(dev, room_id)
             self._publish_payload(dev, out)
 
         def _confirm_head(dev: DanfossDevice) -> tuple[str, str | None]:
@@ -2545,6 +2578,16 @@ class RoomCoordinator:
             )
             if updated is not None:
                 self._save_holds_locked([updated])
+        for transition in self._store.transitions():
+            if transition.heads.get(addr) == "owed":
+                self._holds.note_transition_report(
+                    transition,
+                    self._store.get(transition.room_id),
+                    addr,
+                    self._for_hold(dev),
+                    self._state_seq.get(addr, 0),
+                    self._wall_now(),
+                )
 
     def _plan_holds_locked(self, mono: float, wall: datetime) -> list[HeadWrite]:
         writes: list[HeadWrite] = []
@@ -2565,6 +2608,14 @@ class RoomCoordinator:
             except Exception:
                 # One broken hold must not keep the other rooms from their return.
                 _LOGGER.exception("room coordinator: hold %s not followed", hold.hold_id)
+                continue
+            writes.extend(planned)
+            budget -= sum(1 for w in planned if not w.read)
+        for transition in self._store.transitions():
+            try:
+                planned = self._plan_transition_locked(transition, mono, wall, budget)
+            except Exception:
+                _LOGGER.exception("room coordinator: room %s not followed", transition.room_id)
                 continue
             writes.extend(planned)
             budget -= sum(1 for w in planned if not w.read)
@@ -2626,12 +2677,12 @@ class RoomCoordinator:
 
         A room armed while its holiday is already active (``room/arm``, or members reported late)
         joins it at the next pass: the rooms applied are the keys of ``saved_modes``. Only those
-        get the exit writes at the end edge.
+        leave it at the end edge.
 
-        Returns ``True`` when any room or holiday state changed.
+        Only records what each head owes (:class:`RoomTransition`); the caller runs the hold pass
+        that writes it once the lock is released. Returns ``True`` when any state changed.
         """
         changed = False
-        writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
 
         with self._lock:
             for hol in self._store.holidays():
@@ -2640,54 +2691,54 @@ class RoomCoordinator:
                     end_dt = parse_iso_datetime(hol.end, default_tz=wall_now.tzinfo)
                 except HolidayValidationError:
                     continue
-
-                if start_dt <= wall_now < end_dt:
-                    saved = dict(hol.saved_modes)
-                    any_armed = False
-                    for rid in hol.room_ids:
-                        if rid not in self._armed_rooms:
-                            continue
-                        if hol.active and rid in hol.saved_modes:
-                            continue  # already in the holiday
-                        try:
-                            room = self._store.get(rid)
-                        except RoomStoreError:
-                            continue
-                        members = self._members_of(room.members)
-                        if room.members and not members:
-                            # Wait for bridge/devices to report members before flipping active.
-                            continue
-                        any_armed = True
-                        saved.setdefault(rid, str(room.desired.get("mode") or "schedule"))
-                        if self._other_running_holiday(
-                            rid, hol.holiday_id, wall_now
-                        ) is None or not self._held_at(room, hol.temperature):
-                            writes.extend(self._build_holiday_hold_writes(room, hol.temperature))
-                    if any_armed:
-                        self._store.update_holiday_state(
-                            hol.holiday_id, active=True, saved_modes=saved
-                        )
-                        changed = True
-
-                elif wall_now >= end_dt and hol.active:
-                    pending_devices = False
-                    for rid in hol.room_ids:
-                        if rid not in self._armed_rooms or rid not in hol.saved_modes:
-                            continue
-                        try:
-                            room = self._store.get(rid)
-                        except RoomStoreError:
-                            continue
-                        if room.members and not self._members_of(room.members):
-                            pending_devices = True
-                            continue
-                        writes.extend(self._leave_holiday_writes(rid, hol.holiday_id, wall_now))
-                    if not pending_devices:
-                        self._store.update_holiday_state(hol.holiday_id, active=False)
-                        changed = True
-
-        self._publish_writes(writes)
+                running = start_dt <= wall_now < end_dt
+                try:
+                    # One write per holiday. A start that cannot be stored waits, as nothing would
+                    # end it after a restart; a full disk never holds back an end.
+                    with self._edge_batch_locked(undo=running):
+                        if running:
+                            changed |= self._start_holiday_locked(hol, wall_now)
+                        elif wall_now >= end_dt and hol.active:
+                            # A head not reported yet, or a room not armed now, is owed it too.
+                            for rid in hol.room_ids:
+                                if rid in hol.saved_modes:
+                                    self._leave_holiday_locked(rid, hol, wall_now)
+                            self._store.update_holiday_state(hol.holiday_id, active=False)
+                            changed = True
+                except OSError as err:
+                    _LOGGER.error(
+                        "room coordinator: holiday %s cannot be stored (%s): %s",
+                        hol.holiday_id,
+                        "its start waits" if running else "its end is applied all the same",
+                        err,
+                    )
         return changed
+
+    def _start_holiday_locked(self, hol: CoordinatorHoliday, wall_now: datetime) -> bool:
+        """Put the armed rooms not yet in ``hol`` on it. Caller holds the lock."""
+        saved = dict(hol.saved_modes)
+        any_armed = False
+        for rid in hol.room_ids:
+            if rid not in self._armed_rooms:
+                continue
+            if hol.active and rid in hol.saved_modes:
+                continue  # already in the holiday
+            try:
+                room = self._store.get(rid)
+            except RoomStoreError:
+                continue
+            if room.members and not self._members_of(room.members):
+                # Wait for bridge/devices to report members before flipping active.
+                continue
+            any_armed = True
+            saved.setdefault(rid, str(room.desired.get("mode") or "schedule"))
+            if self._other_running_holiday(
+                rid, hol.holiday_id, wall_now
+            ) is None or not self._held_at(room, hol.temperature):
+                self._enter_holiday_locked(room, hol.temperature, wall_now)
+        if any_armed:
+            self._store.update_holiday_state(hol.holiday_id, active=True, saved_modes=saved)
+        return any_armed
 
     @staticmethod
     def _held_at(room: CoordinatorRoom, temperature: float) -> bool:
@@ -2712,67 +2763,221 @@ class RoomCoordinator:
                 return hol
         return None
 
-    def _build_holiday_hold_writes(
-        self, room: CoordinatorRoom, temperature: float
-    ) -> list[tuple[DanfossDevice, dict[str, Any]]]:
-        """Hold ``room`` at the holiday ``temperature``. Caller holds the lock."""
-        self._store.update_desired(room.room_id, {"mode": "holiday", "setpoint": temperature})
-        self._reconcile.reset_room(room.room_id)
-        if self._store.open_hold(room.room_id) is not None:
-            return []  # the return of the hold takes the heads to the holiday
-        writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
-        for dev in self._members_of(room.members):
-            if dev.online:
-                payload = encode_z2m_set_command(setpoint=temperature, setpoint_scheduled=True)
-                payload["programming_operation_mode"] = "setpoint"
-                writes.append((dev, payload))
-        return writes
+    def _enter_holiday_locked(
+        self, room: CoordinatorRoom, temperature: float, wall: datetime
+    ) -> None:
+        """Every head of ``room`` owes the holiday ``temperature``. Caller holds the lock."""
+        self._begin_transition_locked(
+            replace(room, desired={**room.desired, "mode": "holiday", "setpoint": temperature}),
+            temperature,
+            wall,
+        )
 
-    def _leave_holiday_writes(
-        self, room_id: str, holiday_id: str, wall_now: datetime
-    ) -> list[tuple[DanfossDevice, dict[str, Any]]]:
-        """Take ``room_id`` out of ``holiday_id``: to another running holiday, else its schedule."""
-        other = self._other_running_holiday(room_id, holiday_id, wall_now)
-        if other is None:
-            return self._build_holiday_exit_writes_locked(room_id)
-        room = self._store.get(room_id)
-        if room.desired.get("mode") != "holiday" or self._held_at(room, other.temperature):
-            return []
-        return self._build_holiday_hold_writes(room, other.temperature)
+    def _leave_holiday_locked(self, room_id: str, hol: CoordinatorHoliday, wall: datetime) -> None:
+        """Take ``room_id`` out of ``hol``: to another running holiday, else its schedule.
 
-    def _build_holiday_exit_writes_locked(
-        self, room_id: str
-    ) -> list[tuple[DanfossDevice, dict[str, Any]]]:
-        """Return writes to return ``room_id`` back to ``schedule`` after a holiday ends."""
+        A room set to manual or pause meanwhile goes back to its schedule too: left there, it could
+        still be cold at the reopening. One already back on its schedule by a request is left as it
+        is: its heads already owe it (:meth:`_change_mode_locked`).
+        """
         try:
             room = self._store.get(room_id)
         except RoomStoreError:
+            return
+        mode = room.desired.get("mode")
+        other = self._other_running_holiday(room_id, hol.holiday_id, wall)
+        if other is not None:
+            if mode == "holiday" and not self._held_at(room, other.temperature):
+                self._enter_holiday_locked(room, other.temperature, wall)
+            return
+        if mode == "schedule":
+            return
+        held = room.desired.get("setpoint")
+        desired = {**room.desired, "mode": "schedule"}
+        desired.pop("setpoint", None)
+        self._begin_transition_locked(
+            replace(room, desired=desired),
+            float(held) if isinstance(held, (int, float)) else hol.temperature,
+            wall,
+        )
+
+    def _begin_transition_locked(
+        self, room: CoordinatorRoom, leaving: float, wall: datetime
+    ) -> None:
+        """Store what ``room`` becomes and the heads that owe it; the hold pass writes them."""
+        self._edges_begun.append(room.room_id)
+        if self._store.open_hold(room.room_id) is not None or not room.members:
+            # The return of the hold takes the heads to ``desired``.
+            self._store.update_desired(room.room_id, room.desired, remove_keys=("mode", "setpoint"))
+            return
+        transition = RoomTransition.begin(
+            room,
+            leaving=leaving,
+            target=transition_target(room),
+            since=wall.isoformat(timespec="seconds"),
+        )
+        self._store.begin_transition(transition, room)
+
+    @contextlib.contextmanager
+    def _edge_batch_locked(self, *, undo: bool) -> Iterator[None]:
+        """One write for the edges decided inside. Always used around ``_begin_transition_locked``.
+
+        The progress of the heads starts again only for an edge that is kept: one that is undone at
+        every pass must not make the previous one start again each time.
+        """
+        self._edges_begun.clear()
+        kept = not undo
+        try:
+            with self._store.batch(undo=undo):
+                yield
+            kept = True
+        finally:
+            for room_id in self._edges_begun if kept else ():
+                self._reconcile.reset_room(room_id)
+                transition = self._store.transition(room_id)
+                if transition is not None:
+                    self._holds.forget(transition.hold_id)
+                    self._hold_warned.discard(transition.hold_id)
+                    _LOGGER.info(
+                        "room coordinator: room %s, heads owed %s", room_id, transition.target
+                    )
+            self._edges_begun.clear()
+
+    def _change_mode_locked(
+        self, room_id: str, changes: Mapping[str, Any], remove_keys: Iterable[str] = ()
+    ) -> None:
+        """Store a mode asked by a request, inside a batch. Caller holds the lock.
+
+        Out of a holiday, every head owes it: a head that misses the request would keep the holiday
+        setpoint, for good if the room is back on its schedule (the end then leaves it as it is).
+        """
+        room = self._store.get(room_id)
+        if (
+            room.desired.get("mode") != "holiday"
+            or changes.get("mode") == "holiday"
+            or self._store.open_hold(room_id) is not None
+        ):
+            room = self._store.update_desired(room_id, changes, remove_keys=remove_keys)
+            owed = self._store.transition(room_id)
+            if owed is not None and owed.target != transition_target(room):
+                # Now, not at the next pass: it would forget what the job of the request wrote.
+                self._store.update_transition(replace(owed, target=transition_target(room)))
+                self._holds.restart_heads(owed.hold_id)
+            return
+        held = room.desired.get("setpoint")
+        desired = {k: v for k, v in room.desired.items() if k not in set(remove_keys)}
+        self._begin_transition_locked(
+            replace(room, desired={**desired, **changes}),
+            float(held) if isinstance(held, (int, float)) else 0.0,
+            self._wall_now(),
+        )
+
+    def _note_request_write(self, dev: DanfossDevice, room_id: str) -> None:
+        """Called by a job right before it writes the mode of a head."""
+        addr = normalize_address(dev.id)
+        with self._lock:
+            owed = self._store.transition(room_id)
+            if owed is not None and owed.heads.get(addr) == "owed":
+                self._holds.note_request_write(
+                    owed.hold_id, addr, self._state_seq.get(addr, 0), self._now()
+                )
+
+    def _refuse_not_stored(self, action: str, err: OSError, transaction: Any) -> None:
+        self._respond(
+            action,
+            {
+                "status": "error",
+                "error": f"the request cannot be stored: {err} (nothing was changed)",
+                "job_status": "failed",
+            },
+            transaction,
+        )
+
+    def _transition_blocked_locked(self, transition: RoomTransition) -> str | None:
+        """Why the heads are not written now. A return goes on with ``enable_holidays`` off."""
+        if transition.room_id not in self._armed_rooms:
+            return "room not armed"
+        room = self._store.get(transition.room_id)
+        if not self._enable_holidays and room.desired.get("mode") == "holiday":
+            return "holidays off"
+        return None
+
+    def _transition_view_locked(
+        self, transition: RoomTransition, mono: float, wall: datetime
+    ) -> dict[str, Any]:
+        return {
+            "to": str(self._store.get(transition.room_id).desired.get("mode") or "schedule"),
+            "since": transition.returning_since,
+            "overdue": self._holds.is_overdue(transition, now=mono, wall=wall),
+            "blocked": self._transition_blocked_locked(transition),
+            "heads_owed": [
+                a
+                for a in transition.members
+                if transition.heads.get(normalize_address(a)) == "owed"
+            ],
+        }
+
+    def _plan_transition_locked(
+        self, transition: RoomTransition, mono: float, wall: datetime, budget: int
+    ) -> list[HeadWrite]:
+        room = self._store.get(transition.room_id)
+        members = {normalize_address(a) for a in room.members}
+        if not transition.heads.keys() <= members:
+            # A head taken out of the room is no longer ours to write.
+            transition = replace(
+                transition,
+                members=tuple(a for a in transition.members if normalize_address(a) in members),
+                heads={a: p for a, p in transition.heads.items() if a in members},
+            )
+            self._save_transition_locked(transition)
+        if set(transition.heads.values()) <= {"returned"}:
+            self._close_transition_locked(transition)
             return []
-        preheat = bool(room.desired.get("preheat", False))
-        self._store.update_desired(room_id, {"mode": "schedule"}, remove_keys=("setpoint",))
-        self._reconcile.reset_room(room_id)
-        if self._store.open_hold(room_id) is not None:
-            return []  # the return of the hold takes the heads back to the schedule
+        blocked = self._transition_blocked_locked(transition)
+        overdue = self._holds.is_overdue(transition, now=mono, wall=wall)
+        if (overdue or blocked) and transition.hold_id not in self._hold_warned:
+            self._hold_warned.add(transition.hold_id)
+            _LOGGER.warning(
+                "room coordinator: holiday change of room %s: %s, heads %s",
+                transition.room_id,
+                blocked or "not confirmed yet",
+                transition.heads,
+            )
+        if blocked or self._transport_connected() is False:
+            return []
+        if self._room_busy(transition.room_id):
+            budget = 0  # a request is writing this room: only read back what it wrote
+        updated, planned = self._holds.evaluate(
+            transition,
+            room,
+            {a: self._for_hold(d) for a, d in self._fleet.items()},
+            self._state_seq,
+            now=mono,
+            wall=wall,
+            budget=budget,
+        )
+        if set(updated.heads.values()) <= {"returned"}:
+            self._close_transition_locked(updated)
+        elif updated is not transition:
+            self._save_transition_locked(updated)
+        return planned
 
-        day_payloads: list[dict[str, Any]] = []
-        if not self._mode_change_keeps_schedule and isinstance(room.schedule, Mapping):
-            days = room.schedule.get("days")
-            if isinstance(days, Mapping):
-                sched = room.schedule
-                c = float(sched.get("comfort", room.desired.get("comfort", _DEFAULT_COMFORT_C)))
-                s = float(sched.get("setback", room.desired.get("setback", _DEFAULT_SETBACK_C)))
-                with contextlib.suppress(ScheduleWriteValidationError):
-                    _, day_payloads = build_z2m_schedule_payloads(days, c, s)
+    def _save_transition_locked(self, transition: RoomTransition) -> None:
+        """Record progress. A full disk must not stop a return: it only costs a repeated one."""
+        try:
+            self._store.update_transition(transition)
+        except OSError:
+            _LOGGER.exception("room coordinator: holiday progress not saved")
 
-        prog_mode = "schedule_with_preheat" if preheat else "schedule"
-        writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
-        for dev in self._members_of(room.members):
-            if not dev.online:
-                continue
-            for dp in day_payloads:
-                writes.append((dev, dp))
-            writes.append((dev, {"programming_operation_mode": prog_mode}))
-        return writes
+    def _close_transition_locked(self, transition: RoomTransition) -> None:
+        self._holds.forget(transition.hold_id)
+        self._hold_warned.discard(transition.hold_id)
+        self._reconcile.reset_room(transition.room_id)
+        try:
+            self._store.drop_transition(transition.room_id)
+        except OSError:
+            _LOGGER.exception("room coordinator: holiday progress not saved")
+        _LOGGER.info("room coordinator: room %s, every head confirmed", transition.room_id)
 
     # --- store-only & holiday requests ---------------------------------------------------------
 
@@ -2793,7 +2998,7 @@ class RoomCoordinator:
             reply = {"status": "error", "error": str(err)}
         else:
             reply = {"status": "ok", **data}
-            if action in _HOLD_ACTIONS:
+            if action in _HOLD_ACTIONS or action in ("holiday/set", "holiday/cancel"):
                 self._run_holds(self._now(), self._wall_now())
             if (
                 action == "refresh"
@@ -2978,7 +3183,7 @@ class RoomCoordinator:
         )
         if on_holiday:
             # Disarmed, the room would keep the holiday setpoint on its heads and in ``desired``
-            # after the holiday ends (the end edge skips rooms that are not armed).
+            # after the holiday ends (a room that is not armed is never written).
             raise RoomStoreError(
                 f"room(s) {', '.join(on_holiday)} are in a running holiday: cancel the holiday "
                 "(holiday/cancel) or wait for its end before disarming (nothing was disarmed)"
@@ -3029,11 +3234,11 @@ class RoomCoordinator:
         ended = wall >= parse_iso_datetime(end_s, default_tz=wall.tzinfo)
         leaving: list[str] = []
         retuned: list[str] = []
-        if self._enable_holidays and before is not None and before.active:
+        if before is not None and before.active:
             # Rooms on this holiday whose heads this edit changes. A room set by hand since (no
             # longer in ``holiday`` mode) is left as it is.
             for rid in before.saved_modes:
-                if rid not in known or rid not in self._armed_rooms:
+                if rid not in known:
                     continue
                 if self._store.get(rid).desired.get("mode") != "holiday":
                     continue
@@ -3051,15 +3256,15 @@ class RoomCoordinator:
                     f"no head reported yet for room(s) {', '.join(sorted(unseen))}, which this "
                     "change must write to: try again later (nothing was changed)"
                 )
-        hol: CoordinatorHoliday = self._store.upsert_holiday(
-            start=start_s,
-            end=end_s,
-            temperature=temp,
-            room_ids=room_ids,
-            name=name,
-            holiday_id=holiday_id,
-        )
-        if self._enable_holidays:
+        with self._holiday_request_locked():
+            hol: CoordinatorHoliday = self._store.upsert_holiday(
+                start=start_s,
+                end=end_s,
+                temperature=temp,
+                room_ids=room_ids,
+                name=name,
+                holiday_id=holiday_id,
+            )
             if before is not None:
                 running = before.active and not postponed
                 self._store.update_holiday_state(
@@ -3069,15 +3274,23 @@ class RoomCoordinator:
                     if running
                     else {},
                 )
-            writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
             for rid in leaving:
-                writes.extend(self._leave_holiday_writes(rid, hol.holiday_id, wall))
+                self._leave_holiday_locked(rid, hol, wall)
             for rid in retuned:
-                writes.extend(self._build_holiday_hold_writes(self._store.get(rid), temp))
-            self._publish_writes(writes)
+                self._enter_holiday_locked(self._store.get(rid), temp, wall)
+        if self._enable_holidays:
             self._reconcile_holidays(wall)
             hol = self._store.get_holiday(hol.holiday_id)
         return {"holiday": hol.to_dict()}
+
+    @contextlib.contextmanager
+    def _holiday_request_locked(self) -> Iterator[None]:
+        """All the changes of a holiday request in one write, or none and an error."""
+        try:
+            with self._edge_batch_locked(undo=True):
+                yield
+        except OSError as err:
+            raise RoomStoreError(f"the holiday cannot be stored: {err}") from err
 
     def _apply_holiday_cancel(self, payload: dict[str, Any]) -> dict[str, Any]:
         hid = str(payload.get("holiday_id") or "").strip()
@@ -3085,14 +3298,12 @@ class RoomCoordinator:
             raise RoomStoreError("holiday_id is required")
         hol = self._store.get_holiday(hid)
         wall = self._wall_now()
-        writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
-        if hol.active and self._enable_holidays:
-            for rid in hol.room_ids:
-                if rid in self._armed_rooms and rid in hol.saved_modes:
-                    writes.extend(self._leave_holiday_writes(rid, hid, wall))
-        self._store.delete_holiday(hid)
-        if writes:
-            self._publish_writes(writes)
+        with self._holiday_request_locked():
+            if hol.active:
+                for rid in hol.room_ids:
+                    if rid in hol.saved_modes:
+                        self._leave_holiday_locked(rid, hol, wall)
+            self._store.delete_holiday(hid)
         return {"holiday_id": hid, "cancelled": True}
 
 

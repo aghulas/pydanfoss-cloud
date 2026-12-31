@@ -767,8 +767,7 @@ def test_offline_known_before_the_device_list(tmp_path: Path) -> None:
     assert "offline" in site.hold()["error"]
 
 
-def test_offline_before_the_device_list_changes_nothing_without_holds(tmp_path: Path) -> None:
-    """The end of a holiday is sent once: it must still leave as it did before holds existed."""
+def test_offline_before_the_device_list_delays_the_end_of_a_holiday(tmp_path: Path) -> None:
     site = Site(tmp_path, enable_holds=False, enable_holidays=True)
     site.ask(
         "holiday/set",
@@ -787,7 +786,12 @@ def test_offline_before_the_device_list_changes_nothing_without_holds(tmp_path: 
     site.published.clear()
     site.boot()
     site.step()
-    assert len(site.sets()) == 16
+    assert site.sets() == []
+    for head in site.heads.values():
+        site.online(head, True)
+    site.run(2)
+    assert site.states() == [("schedule", 19.0)] * 2
+    assert len(site.sets()) == 16  # seven days and the mode, once per head
 
 
 def test_offline_before_the_device_list_holds_back_the_proof(tmp_path: Path) -> None:

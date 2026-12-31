@@ -48,6 +48,19 @@ def _setup(**kw: Any) -> tuple[FakeTransport, RoomCoordinator, RoomStore, FakeCl
     return tx, coord, store, clock
 
 
+def _confirm(tx: FakeTransport, coord: RoomCoordinator, clock: FakeClock) -> None:
+    """Both heads are read back at the holiday setpoint."""
+    for _ in range(2):
+        for head in ("head_A1", "head_B1"):
+            tx.inject(
+                f"zigbee2mqtt/{head}",
+                {"programming_operation_mode": "setpoint", "occupied_heating_setpoint": 5.0},
+            )
+        coord.tick()
+        clock.mono += 10
+    tx.published.clear()
+
+
 def _sent(tx: FakeTransport) -> dict[str, list[dict[str, Any]]]:
     out: dict[str, list[dict[str, Any]]] = {}
     for topic, body in tx.sets():
@@ -70,7 +83,8 @@ def test_new_temperature_is_sent_once_to_the_rooms_on_holiday() -> None:
 
 
 def test_new_temperature_leaves_alone_a_room_set_by_hand() -> None:
-    tx, _coord, store, _clock = _setup()
+    tx, coord, store, clock = _setup()
+    _confirm(tx, coord, clock)
     store.update_desired("r2", {"mode": "manual", "setpoint": 19.0})
     _set(tx, temperature=8.0)
     assert _sent(tx) == {"head_A1": [_held(8.0)]}
@@ -90,7 +104,8 @@ def test_room_removed_from_a_running_holiday_goes_back_to_its_schedule() -> None
 
 
 def test_removed_room_set_by_hand_keeps_its_setpoint() -> None:
-    tx, _coord, store, _clock = _setup()
+    tx, coord, store, clock = _setup()
+    _confirm(tx, coord, clock)
     store.update_desired("r2", {"mode": "manual", "setpoint": 19.0})
     _set(tx, room_ids=["r1"])
     assert _sent(tx) == {}
