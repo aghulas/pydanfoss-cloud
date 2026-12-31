@@ -62,6 +62,17 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.24.1** — `room_coordinator` / `room_hold` / `room_store`: the start and the end of a holiday are
+  repeated until every head is read back, across restarts, broker outages and offline heads
+  (`docs/holiday-transitions.md`). They were sent once: a head that missed the end stayed at the holiday
+  setpoint unless `reconcile_drift` was on. Cancelling or editing a holiday, and a mode or a schedule asked
+  during one, are followed the same way. No new option.
+  - `bridge/rooms` shows `transition` while heads still owe a change (`heads_owed`, `overdue`, `blocked`).
+  - At most four heads are written per pass, so a large site takes a few passes at each edge.
+  - With a full disk, a holiday start waits and a holiday, mode or schedule request is refused; an end is
+    still applied.
+  - Before going back to an older version, wait until no room carries `transition`.
+  Synthetic tests only: not tried on a real head yet.
 - **0.24.0** — `cloud_dp199` / `bridge_daemon` / `decode`: live temperature, and no
   heating shown on a `Heat` nothing confirms. No request is added to the account.
   - Pushed readings, with `cloud_mqtt_listen` on: the temperature of a head (DP 169, hundredths) and the
