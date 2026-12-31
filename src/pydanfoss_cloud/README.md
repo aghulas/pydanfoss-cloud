@@ -73,7 +73,9 @@ pip install -e '.[local,mqtt]'         # development install from the repository
     the room is at least 3 °C above the setpoint. Seen on real hardware on 2026-12-30. Any missing value
     leaves the cloud's answer.
   - `radiator_covered` is read from the device list (DP 159) and published.
-  Synthetic tests only: not run on a live installation yet.
+  Compared with the recorded heating of one site (December 2026, 3,078 room-hours shown as heating): a wider rule,
+  asking neither covered mode nor the absence of a sensor or of a preheat, hides 45 minutes, 20 of them the false
+  `Heat` above and the rest one 5-minute step in five rooms. The live temperature has synthetic tests only.
 - **0.23.0** — `bridge_health` (new), `bridge_daemon`, `cloud_dp199`: the bridge when its
   reads go wrong or come late. The number of polls does not change.
   - Cloud outage: a device neither read nor heard for 30 minutes (`STALE_AFTER_S`, three polls if
