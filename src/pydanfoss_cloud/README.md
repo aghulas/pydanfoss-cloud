@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **0.24.0** (not released) — `cloud_dp199` / `bridge_daemon` / `decode`: live temperature, and no
+- **0.24.0** — `cloud_dp199` / `bridge_daemon` / `decode`: live temperature, and no
   heating shown on a `Heat` nothing confirms. No request is added to the account.
   - Pushed readings, with `cloud_mqtt_listen` on: the temperature of a head (DP 169, hundredths) and the
     temperature, humidity and battery of a room sensor (DP 1, 2, 4). They win over the list for 15
@@ -73,6 +73,8 @@ pip install -e '.[local,mqtt]'         # development install from the repository
     the room is at least 3 °C above the setpoint. Seen on real hardware on 2026-12-30. Any missing value
     leaves the cloud's answer.
   - `radiator_covered` is read from the device list (DP 159) and published.
+  - Room coordinator: `room/hold` and `room/release-hold`, one setpoint for one room until a given time
+    (`docs/room-hold.md`). Closed unless `enable_holds` is on. Not tried on a real head yet.
   Compared with the recorded heating of one site (December 2026, 3,078 room-hours shown as heating): a wider rule,
   asking neither covered mode nor the absence of a sensor or of a preheat, hides 45 minutes, 20 of them the false
   `Heat` above and the rest one 5-minute step in five rooms. The live temperature has synthetic tests only.
