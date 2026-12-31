@@ -115,6 +115,10 @@ Every write stage is **closed by default**:
     90 min; at least two usable estimates are needed.
   - `--enable-holidays` (`DANFOSS_ENABLE_HOLIDAYS`): Stage 7 holiday edge automation (reconciled
     at startup and on ticks; publishes `bridge/holidays`).
+  - `--enable-holds` (`DANFOSS_ENABLE_HOLDS`): accepts `room/hold`, one setpoint for one room until a
+    given time, then a return to the schedule repeated until every head is read back.
+    `--hold-max-duration-s` (`DANFOSS_HOLD_MAX_DURATION_S`, 12 h) caps it. See
+    [`docs/room-hold.md`](docs/room-hold.md). Not tried on a real head yet.
   - `--propagate-window-open` (`DANFOSS_PROPAGATE_WINDOW_OPEN`): Stage 7 cross-room
     `window_open_external` propagation with max-duration cap. A head in covered-radiator mode may
     ignore it: the log warns, and `bridge/rooms` lists such heads in `window_blind_heads` (with or

@@ -196,13 +196,15 @@ def build_room_view(
     *,
     reconcile_blocked: Sequence[str] = (),
     now: datetime | None = None,
+    drift_room: CoordinatorRoom | None = None,
 ) -> dict[str, Any]:
     """Build one ``bridge/rooms`` object for a room from its reported members (+ optional sensor).
 
     Shape matches what ``danfoss2mqtt`` already publishes (``group_id``, ``name``, ``home_id``,
     ``members``, ``temperature``, ``humidity``, ``setpoint``, ``setpoints``, ``mode``, ``heating``,
     ``schedule``) plus ``home_name``, ``desired`` and ``drift`` (``docs/z2m-cloud-parity.md`` §5.1),
-    and ``window_blind_heads`` (:func:`window_blind_heads`).
+    and ``window_blind_heads`` (:func:`window_blind_heads`). ``drift_room``: the
+    room to compare the heads with instead of ``room`` (a held room, ``docs/room-hold.md``).
     """
     agg = aggregate_room(
         Room(
@@ -244,7 +246,7 @@ def build_room_view(
         "max_setpoint": agg.max_setpoint,
         "schedule": room.schedule,
         "desired": dict(room.desired),
-        "drift": _drift_members(room, members, now=now),
+        "drift": _drift_members(drift_room or room, members, now=now),
         "reconcile_blocked": list(reconcile_blocked),
         "window_blind_heads": window_blind_heads(room, members),
     }
