@@ -260,6 +260,8 @@ class DanfossDevice:
     # ZigBee firmware version (sub.list ``verSw``), Zigbee2MQTT's ``software_build_id``; None =
     # not read (the bridge fills it from its firmware poll, never from a guess).
     software_build_id: str | None = None
+    # Built from a ``danfoss2mqtt`` descriptor (``z2m_contract``), not a native Zigbee2MQTT one.
+    from_cloud_bridge: bool = False
 
     @property
     def is_head(self) -> bool:

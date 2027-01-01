@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime
+from time import monotonic
 from typing import Any
 
 from . import schedule
@@ -42,12 +43,33 @@ _SESSION_ERRORS = frozenset(
 )
 
 
+# Login answers that say nothing about the credentials: flood limit and server errors, 5xx codes
+# included. Only the first was ever seen on this API. Any other code counts as a refusal.
+_TEMPORARY_LOGIN_ERRORS = frozenset(
+    {
+        "REQUEST_TOO_FREQUENTLY",
+        "SYSTEM_ERROR",
+        "SERVER_ERROR",
+        "INTERNAL_SERVER_ERROR",
+        "SERVICE_UNAVAILABLE",
+    }
+)
+
+# With ``space_logins``: wait after a failed login (seconds), doubled at each new failure.
+LOGIN_RETRY_S = 60.0
+LOGIN_RETRY_MAX_S = 900.0
+
+
 class CloudError(RuntimeError):
     """Error on the path-1a cloud channel (login refused, session, cloud refusal)."""
 
 
 class CloudAuthError(CloudError):
     """Credentials or installation secrets refused (login impossible)."""
+
+
+class LoginPostponedError(CloudError):
+    """No login was sent: the last one failed too recently. ``__cause__`` is that failure."""
 
 
 class CloudWriteError(CloudError):
@@ -73,6 +95,11 @@ def _is_session_error(err: TuyaApiError) -> bool:
         return True
     msg = (err.msg or "").lower()
     return "session" in msg or "sign invalid" in msg or "token is expired" in msg
+
+
+def _is_temporary_login_error(err: TuyaApiError) -> bool:
+    code = (str(err.code) if err.code is not None else "").upper()
+    return code in _TEMPORARY_LOGIN_ERRORS or (len(code) == 3 and code[0] == "5" and code.isdigit())
 
 
 DISTINCT_DEVICE_ID_MARKER = "ha"
@@ -123,6 +150,7 @@ class CloudClient:
         uid: str | None = None,
         partner_identity: str | None = None,
         device_label: str | None = None,
+        space_logins: bool = False,
     ) -> None:
         self._username = username
         self._password = password
@@ -151,6 +179,13 @@ class CloudClient:
         self._device_label = device_label
         self._client: TuyaHttpClient | None = None
         self._lock = asyncio.Lock()
+        # Every request may log in by itself. For a client that runs unattended, ``space_logins``
+        # makes them all wait after a failed login (``LoginPostponedError`` meanwhile).
+        self._space_logins = space_logins
+        self._login_lock = asyncio.Lock()
+        self._login_error: Exception | None = None
+        self._login_delay = 0.0
+        self._login_after = 0.0
 
     def _refuse_floor_heating(self, res_id: str | int, pid: str | None = None) -> None:
         """Icon floor heating is read only: no write was ever tried on it."""
@@ -206,10 +241,42 @@ class CloudClient:
         )
 
     async def async_login(self) -> None:
-        """Open a session (email/password login) and prepare the HTTP client."""
+        """Open a session (email/password login) and prepare the HTTP client.
+
+        Raises ``CloudAuthError`` when the cloud refuses the login, a plain ``CloudError`` when it
+        only says to come back later. A network error is raised as it is.
+        """
+        async with self._login_lock:
+            await self._login_unless_postponed()
+
+    async def _renew_session(self, sid: str | None) -> None:
+        """Log in to replace the session ``sid``, unless another request did it meanwhile."""
+        async with self._login_lock:
+            if self._sid == sid:
+                await self._login_unless_postponed()
+
+    async def _login_unless_postponed(self) -> None:
+        wait = self._login_after - monotonic()
+        if self._space_logins and self._login_error is not None and wait > 0:
+            last = self._login_error
+            what = str(last) if isinstance(last, CloudError) else type(last).__name__
+            raise LoginPostponedError(f"next login in {wait:.0f} s, last: {what}") from last
+        try:
+            await self._login()
+        except Exception as err:
+            self._login_error = err
+            self._login_delay = min(LOGIN_RETRY_MAX_S, max(LOGIN_RETRY_S, self._login_delay * 2))
+            self._login_after = monotonic() + self._login_delay
+            raise
+        self._login_error = None
+        self._login_delay = 0.0
+
+    async def _login(self) -> None:
         try:
             res = await asyncio.to_thread(self._login_sync)
         except TuyaApiError as err:
+            if _is_temporary_login_error(err):
+                raise CloudError(f"login not possible now: {err.code} {err.msg}") from err
             raise CloudAuthError(f"login refused: {err.code} {err.msg}") from err
         if not res.get("sid") or not res.get("ecode"):
             raise CloudAuthError("login without sid/ecode: invalid credentials or secrets.")
@@ -217,16 +284,17 @@ class CloudClient:
         self._ecode = res["ecode"]
         self._uid = res.get("uid")
         self._partner_identity = res.get("partnerIdentity")
-        if self._client is not None:
-            await asyncio.to_thread(self._client.close)
-        self._client = self._build_client()
+        # Replaced before the close: a request sent meanwhile must not use the old session.
+        old, self._client = self._client, self._build_client()
+        if old is not None:
+            await asyncio.to_thread(old.close)
 
     async def _ensure_client(self) -> None:
         if self._client is None:
             if self._sid and self._ecode:
                 self._client = self._build_client()
             else:
-                await self.async_login()
+                await self._renew_session(self._sid)
 
     async def _request_once(self, api: str, version: str, body, extra_params):
         """A single attempt of an ``m.*`` request in the executor, under the lock.
@@ -239,9 +307,13 @@ class CloudClient:
             await self._ensure_client()
             client = self._client
             assert client is not None
-            return await asyncio.to_thread(
-                client.request, api, version, body, extra_params=extra_params
-            )
+            try:
+                return await asyncio.to_thread(
+                    client.request, api, version, body, extra_params=extra_params
+                )
+            except TuyaApiError as err:
+                err.sid = client.sid
+                raise
 
     async def _request(self, api: str, version: str, body=None, extra_params=None):
         """``m.*`` request with a single re-login on a session error, then replay."""
@@ -251,7 +323,7 @@ class CloudClient:
             if not _is_session_error(err):
                 raise CloudError(f"Tuya cloud: {err.code} {err.msg}") from err
             _LOGGER.debug("invalid cloud session (%s): re-login", err.code)
-            await self.async_login()
+            await self._renew_session(err.sid)
             try:
                 return await self._request_once(api, version, body, extra_params)
             except TuyaApiError as err2:

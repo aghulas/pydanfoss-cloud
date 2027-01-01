@@ -147,7 +147,7 @@ A user change writes `occupied_heating_setpoint`; a coordinator-initiated change
 
 ## Security
 
-No credentials, installation secrets (`sign_key`, `ch_key`), or `device_id` are ever committed to this repository. When omitted, `danfoss2mqtt` generates and persists its own dedicated 44-hex `device_id` locally (`0600`).
+No credentials or `device_id` are ever committed to this repository. `sign_key` and `ch_key` are not personal: they are the Danfoss app's own, the same for every install, and are built in (`install_material.py`); type them only if Danfoss changes them. When `device_id` is omitted, `danfoss2mqtt` generates and persists its own dedicated 44-hex `device_id` locally (`0600`).
 
 ## License
 

@@ -177,6 +177,8 @@ def encode_z2m_state(
     heating = dev.heating
     if heating is not None:
         out["running_state"] = "heat" if heating else "idle"
+    if dev.preheating is not None:
+        out["preheat_status"] = dev.preheating
     if dev.battery is not None:
         out["battery"] = dev.battery
     if dev.window_open is not None:
@@ -317,6 +319,7 @@ def decode_z2m_descriptor(entry: dict[str, Any]) -> DanfossDevice | None:
         mesh_id=danfoss_meta.get("mesh_id"),
         online=not bool(entry.get("disabled", False)),
         software_build_id=_build_id(entry.get("software_build_id")),
+        from_cloud_bridge=isinstance(raw_meta, dict),
     )
 
 
@@ -497,6 +500,11 @@ def decode_z2m_state(
     if "running_state" in payload and isinstance(payload["running_state"], str):
         rs = payload["running_state"].strip().lower()
         dev.state = "Heat" if rs in ("heat", "heating") else "NoHeat"
+    if dev.from_cloud_bridge:
+        # Its states are whole: a missing key means unknown. Not read from a native Zigbee2MQTT
+        # head, where no report is configured for it: an old "true" could stay for good.
+        ps = payload.get("preheat_status")
+        dev.preheating = ps if isinstance(ps, bool) else None
     if "battery" in payload and payload["battery"] is not None:
         dev.battery = float(payload["battery"])
 

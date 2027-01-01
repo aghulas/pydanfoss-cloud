@@ -49,6 +49,7 @@ class TuyaApiError(RuntimeError):
         self.code = code
         self.msg = msg
         self.raw = raw
+        self.sid = None  # session of the refused request, set by ``CloudClient``
 
 
 class TuyaHttpClient:
