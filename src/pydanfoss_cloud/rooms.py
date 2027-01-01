@@ -9,6 +9,7 @@ Aggregation used:
 - setpoints (active, comfort/setback) and mode: those of an online reference head - heads in the
   same group are synchronised, so any online member is authoritative;
 - heating: true if **at least one** head opens its valve;
+- preheating: true if at least one head heats ahead of its next setpoint;
 - online: true if at least one head in the group is online.
 """
 
@@ -44,6 +45,7 @@ class RoomState:
     setpoints: dict[str, float] = field(default_factory=dict)
     mode: str | None = None
     heating: bool | None = None
+    preheating: bool | None = None
     min_setpoint: float | None = None
     max_setpoint: float | None = None
     # Identity carried through for the ``bridge/rooms`` contract (companion-contract.md §3): the
@@ -137,6 +139,13 @@ def aggregate_room(room: Room, members: list[DanfossDevice]) -> RoomState:
     # head calls for heat. None when no online head reports a known state.
     heats = [m.heating for m in online]
     heating = (any(heats) if any(h is not None for h in heats) else None) if online else None
+    # A head may still say "preheating" once it no longer heats: both are asked of the same head.
+    preheats = [m.preheating for m in online]
+    preheating = (
+        any(h and p for h, p in zip(heats, preheats, strict=True))
+        if any(p is not None for p in preheats)
+        else None
+    )
     return RoomState(
         group_id=room.group_id,
         name=room.name,
@@ -148,6 +157,7 @@ def aggregate_room(room: Room, members: list[DanfossDevice]) -> RoomState:
         setpoints=dict(ref.setpoints) if ref else {},
         mode=ref.mode if ref else None,
         heating=heating,
+        preheating=preheating,
         min_setpoint=ref.min_setpoint if ref else None,
         max_setpoint=ref.max_setpoint if ref else None,
         home_gid=room.home_gid,

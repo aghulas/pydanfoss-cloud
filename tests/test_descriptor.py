@@ -268,6 +268,7 @@ def test_bridge_rooms_unchanged() -> None:
         "setpoints",
         "mode",
         "heating",
+        "preheating",
         "sensor",
     }
     assert entry["group_id"] == "7001"  # the array stays keyed as before, no prefix

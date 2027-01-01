@@ -798,6 +798,7 @@ def rooms_by_id(rooms: list[RoomState]) -> dict[str, dict[str, Any]]:
             "setpoints": dict(room.setpoints),
             "mode": room.mode,
             "heating": room.heating,
+            "preheating": room.preheating,
             "sensor": room.sensor,
         }
     return out

@@ -7,10 +7,14 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+import requests
+
+from .client import CloudAuthError, CloudError, LoginPostponedError
 from .decode import DanfossDevice
 
 CLOUD_TOPIC = "bridge/cloud"
@@ -29,6 +33,25 @@ READ_STARTING = "starting"  # nothing read yet
 READ_OK = "ok"
 READ_DEGRADED = "degraded"  # the last read failed or was incomplete, the values are recent enough
 READ_STALE = "stale"  # no successful read for ``stale_after_s``
+
+# Why the last read failed (``reason`` of ``bridge/cloud``).
+REASON_CLOUD = "cloud"  # server error, flood limit, bad answer
+REASON_NETWORK = "network"
+REASON_LOGIN = "login_refused"
+
+
+def failure_reason(err: BaseException) -> str | None:
+    """The reason to publish for a failed read; None for an error that is neither the cloud's nor
+    the network's (a bug, most likely)."""
+    if isinstance(err, LoginPostponedError) and err.__cause__ is not None:
+        err = err.__cause__
+    if isinstance(err, CloudAuthError):
+        return REASON_LOGIN
+    # Both of requests' errors are also ``OSError``, but the server did answer.
+    answered = (requests.HTTPError, requests.exceptions.InvalidJSONError, json.JSONDecodeError)
+    if isinstance(err, (CloudError, *answered)):
+        return REASON_CLOUD
+    return REASON_NETWORK if isinstance(err, OSError) else None
 
 
 def stale_after(poll_interval: float) -> float:
@@ -98,6 +121,7 @@ class ReadHealth:
     last_ok: float | None = None
     last_ok_at: int | None = None
     failures: int = 0
+    reason: str | None = None  # of the last failure, None once a read worked
     kept: int = 0
     complete: bool = True
 
@@ -105,11 +129,13 @@ class ReadHealth:
         self.last_ok = now
         self.last_ok_at = int(at)
         self.failures = 0
+        self.reason = None
         self.kept = kept
         self.complete = complete
 
-    def failed(self) -> None:
+    def failed(self, reason: str = REASON_CLOUD) -> None:
         self.failures += 1
+        self.reason = reason
 
     def state(self, now: float) -> str:
         if now - (self.started if self.last_ok is None else self.last_ok) > self.stale_after_s:
@@ -122,6 +148,7 @@ class ReadHealth:
         """The ``bridge/cloud`` document. Counts, times and states only: no id, no error text."""
         return {
             "schema": 1,
+            "reason": self.reason,
             "read": {
                 "state": self.state(now),
                 "last_success": self.last_ok_at,
@@ -140,9 +167,13 @@ __all__ = [
     "READ_OK",
     "READ_STALE",
     "READ_STARTING",
+    "REASON_CLOUD",
+    "REASON_LOGIN",
+    "REASON_NETWORK",
     "STALE_AFTER_S",
     "START_RETRIES",
     "FleetMemory",
     "ReadHealth",
+    "failure_reason",
     "stale_after",
 ]

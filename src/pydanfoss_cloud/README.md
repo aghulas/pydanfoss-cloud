@@ -62,6 +62,33 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Next** — `bridge_daemon`, `bridge_health`, `client`, `z2m_contract`, `rooms`, `install_material` (new):
+  preheating shown, calmer outages, no more keys to type.
+  - Preheating: `danfoss2mqtt` publishes `preheat_status` on a head (DP 123, only when known) and
+    `preheating` on each room of `bridge/rooms` and `bridge/rooms_by_id`: true when one online head both
+    heats and preheats. `decode_z2m_state` reads `preheat_status` into `DanfossDevice.preheating` for the
+    heads of `danfoss2mqtt` only (`from_cloud_bridge`): Zigbee2MQTT configures no report for it.
+  - Login: `REQUEST_TOO_FREQUENTLY` and server errors (5xx codes included) raise `CloudError`, no longer
+    `CloudAuthError`, so they do not ask for a new password. Any other code still raises `CloudAuthError`.
+    Only `REQUEST_TOO_FREQUENTLY` was ever seen; the names of the server errors are assumed.
+  - Failed logins are spaced in `danfoss2mqtt`: 60 s, then twice as long each time, 15 minutes at most, for
+    the polls, the refresh requests and the commands alike. Polls go on meanwhile without a login, and count
+    as failures. After a long refusal or outage at login, the bridge may thus need up to 15 minutes plus one
+    `poll_interval` to come back: the next login goes with the first poll after the wait. For other users
+    of `CloudClient` this is off (`space_logins`).
+  - Requests that find the same session expired at the same time now share one login, for every user of
+    `CloudClient`: each made its own before. An explicit `async_login()` still always logs in.
+  - `bridge/cloud` gains `reason`, at the top level: null when the last poll worked, else `cloud`,
+    `network` or `login_refused`. An unexpected error gives `cloud`.
+  - Logs: one warning line at the first cloud or network failure of a series, one line when reads work
+    again. An unexpected error keeps its traceback, once per series. Rooms or holidays alone refused are
+    said once too, without traceback.
+  - An outage at start no longer uses up the two new reads of an incomplete first list.
+  - `sign_key` and `ch_key` may be left empty: they are the same for every install of the app and are now
+    derived. A typed value still wins, each on its own. An account without keys, ignored until now, starts
+    the bridge.
+  Synthetic tests only: none of this was tried on a real account or a real head, a full login with the
+  derived keys included.
 - **0.25.0** — `icon_cloud` (new), `decode`, `client`, `bridge_daemon`: Danfoss Icon floor heating
   behind a **Danfoss gateway**, **read only**. Its room thermostat could pass for a radiator head,
   with settings read wrong: DP 116 is a head's window detection and an Icon's highest floor
