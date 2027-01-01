@@ -19,6 +19,7 @@ from typing import Any
 
 from .const import SETPOINT_MAX, SETPOINT_MIN, WHITE_LABEL_HEADS
 from .decode import DanfossDevice
+from .icon_cloud import encode_cloud_icon_state
 
 # Known Danfoss models across Zigbee2MQTT and Tuya path 1a.
 HEAD_MODELS = frozenset({"014G2461", "014G2463", "03wvrwpv", "Ally eTRV"})
@@ -96,7 +97,7 @@ def programming_mode_from_z2m(mode: Any) -> tuple[bool | None, bool | None]:
 
 
 def encode_z2m_descriptor(dev: DanfossDevice) -> dict[str, Any]:
-    """Build a ``<prefix>/bridge/devices`` entry for ``dev`` (head, sensor, or boiler relay)."""
+    """Build a ``<prefix>/bridge/devices`` entry for ``dev`` (head, sensor, relay or Icon room)."""
     base = dev.node_id or dev.id or ""
     ieee = base if base.startswith("0x") else f"0x{base}"
     if dev.is_sensor:
@@ -105,6 +106,9 @@ def encode_z2m_descriptor(dev: DanfossDevice) -> dict[str, Any]:
     elif dev.is_relay:
         model = "014G2400"
         desc = "Danfoss Ally boiler relay"
+    elif dev.is_floor_heating:
+        model = "Icon"
+        desc = "Danfoss Icon room thermostat (read only)"
     else:
         model = "014G2461"
         desc = "Danfoss Ally radiator thermostat"
@@ -140,6 +144,9 @@ def encode_z2m_state(
     local_attrs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize ``dev`` (+ optional tunnel attributes) to a ``<prefix>/<name>`` state dict."""
+    if dev.is_floor_heating:
+        return encode_cloud_icon_state(dev.dps)
+
     if dev.is_sensor:
         out_sensor: dict[str, Any] = {}
         if dev.temperature is not None:

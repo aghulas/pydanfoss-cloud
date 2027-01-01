@@ -22,7 +22,7 @@ from typing import Any
 
 from . import schedule
 from ._tuya.http import ENDPOINTS, TuyaApiError, TuyaHttpClient, login
-from .const import RES_TYPE_DEVICE, RES_TYPE_GROUP
+from .const import ICON_PRODUCTS, RES_TYPE_DEVICE, RES_TYPE_GROUP
 from .decode import DanfossDevice, decode_device, holiday_running
 from .messages import MSG_LIST_API, MSG_LIST_VERSION, DanfossMessage, parse_messages
 from .rooms import Room
@@ -101,6 +101,9 @@ def derive_distinct_device_id(device_id: str, marker: str = DISTINCT_DEVICE_ID_M
     return derived
 
 
+_FLOOR_HEATING_READ_ONLY = "Danfoss Icon floor heating is read only: write refused."
+
+
 class CloudClient:
     """Cloud access via the mobile app's API (path 1a)."""
 
@@ -135,6 +138,8 @@ class CloudClient:
         self._sid = sid
         # Completeness of the last ``async_list_devices`` (see the properties below).
         self._device_list_complete = False
+        # Icon devices and their rooms seen so far: a room may come without its product id.
+        self._floor_heating_ids: set[str] = set()
         self._device_list_homes: dict[str, int] = {}
         self._device_home: dict[str, str] = {}
         self._ecode = ecode
@@ -146,6 +151,26 @@ class CloudClient:
         self._device_label = device_label
         self._client: TuyaHttpClient | None = None
         self._lock = asyncio.Lock()
+
+    def _refuse_floor_heating(self, res_id: str | int, pid: str | None = None) -> None:
+        """Icon floor heating is read only: no write was ever tried on it."""
+        if pid in ICON_PRODUCTS or str(res_id) in self._floor_heating_ids:
+            raise CloudWriteError(_FLOOR_HEATING_READ_ONLY)
+
+    async def _refuse_floor_heating_room(self, group_id: str | int, pid: str | None) -> None:
+        """Same for a room, whose product id the cloud may leave out: its members are then read."""
+        self._refuse_floor_heating(group_id, pid)
+        if pid:
+            return
+        await self.async_list_devices()
+        if not self.device_list_complete:
+            raise CloudWriteError("Room without a product id, and its devices could not be read.")
+        found = False
+        for home in await self.async_get_homes():
+            found |= bool((await self.async_group_members(home["gid"])).get(str(group_id)))
+        if not found:
+            raise CloudWriteError("Room without a product id, and its devices could not be read.")
+        self._refuse_floor_heating(group_id)
 
     @property
     def session(self) -> dict[str, str | None]:
@@ -300,6 +325,8 @@ class CloudClient:
             for device in raw:
                 dev = decode_device(device)
                 if dev.id:
+                    if dev.product_id in ICON_PRODUCTS:
+                        self._floor_heating_ids.add(dev.id)
                     count += 1
                     device_home.setdefault(dev.id, str(home["gid"]))
                     if dev.id not in seen:
@@ -778,6 +805,7 @@ class CloudClient:
         """
         if not dev_id:
             raise CloudWriteError("devId required for the unbind.")
+        self._refuse_floor_heating(dev_id)
         return await self._request(
             "smartlife.m.device.reset",
             "3.0",
@@ -807,6 +835,7 @@ class CloudClient:
         """
         if not dev_id or not pid:
             raise CloudWriteError("devId/pid required for the write.")
+        self._refuse_floor_heating(dev_id, pid)
         body = {
             "devId": dev_id,
             "gwId": str(gw_id or dev_id),
@@ -832,6 +861,8 @@ class CloudClient:
         for g in r if isinstance(r, list) else []:
             gid5 = g.get("id") or g.get("groupId")
             if gid5 is not None:
+                if g.get("productId") in ICON_PRODUCTS:
+                    self._floor_heating_ids.add(str(gid5))
                 out.append(
                     {
                         "group_id": gid5,
@@ -854,6 +885,8 @@ class CloudClient:
             group_id = str(entry.get("id"))
             children = (entry.get("children") or {}).get("6") or []
             out[group_id] = [c.get("id") for c in children if c.get("id")]
+            if not self._floor_heating_ids.isdisjoint(out[group_id]):
+                self._floor_heating_ids.add(group_id)
         return out
 
     async def async_list_room_groups(self) -> list[Room]:
@@ -907,6 +940,7 @@ class CloudClient:
 
     async def async_group_publish(self, group_id: str | int, dps: dict) -> object:
         """Publish DPs on a ROOM (group): s.m.dev.group.dp.publish {dps, groupId}."""
+        self._refuse_floor_heating(group_id)
         return await self._request(
             "s.m.dev.group.dp.publish",
             "1.0",
@@ -949,6 +983,7 @@ class CloudClient:
         Empty ``periods`` = day off (no create). Two v1.0 calls, body
         {devId, gwId, loops, pid, resId, resType}.
         """
+        self._refuse_floor_heating(res_id, pid)
         base = {
             "devId": str(res_id),
             "gwId": str(gw_id or res_id),
@@ -976,6 +1011,7 @@ class CloudClient:
         ⚠ Room-wide effect: all heads of the group are affected, and the re-send touches the real
         heating schedule. To validate on real hardware before any use (see CLAUDE.md, memories).
         """
+        await self._refuse_floor_heating_room(group_id, pid)
         await self.async_group_publish(group_id, dps)
         if repush and pid:
             data = await self.async_read_week_timer(group_id, pid)
@@ -1061,6 +1097,8 @@ class CloudClient:
         if errors:
             raise ScheduleValidationError(errors)
         res = await self._resolve_target(target)
+        if res["res_type"] == RES_TYPE_GROUP:
+            await self._refuse_floor_heating_room(res["res_id"], res["pid"])
         written: list[str] = []
         for day, ranges in days.items():
             if day not in schedule.DAYS:
@@ -1079,6 +1117,8 @@ class CloudClient:
     async def async_restore_schedule(self, target: dict) -> dict:
         """Back to schedule (R4): rewrite all SEVEN days, then publish `at_home` LAST."""
         res = await self._resolve_target(target)
+        if res["res_type"] == RES_TYPE_GROUP:
+            await self._refuse_floor_heating_room(res["res_id"], res["pid"])
         current = await self.async_get_schedule(target)
         days = current["days"]
         for day in schedule.DAYS:

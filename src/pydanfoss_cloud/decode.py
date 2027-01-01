@@ -13,7 +13,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .const import WHITE_LABEL_HEADS, WhiteLabelHead
+from .const import (
+    ICON_MODULE_PRODUCT,
+    ICON_ROOM_PRODUCT,
+    WHITE_LABEL_HEADS,
+    WhiteLabelHead,
+)
 
 # --- Fault table (DP 45 `fault` / DP 184 `sw_error_code`): Danfoss "SW error code" bit field
 # (Zigbee attribute 0x4000, diagnostic cluster 0x0B05). Identical to ZHA and Zigbee2MQTT.
@@ -176,6 +181,17 @@ def category_of(category: str | None) -> str:
 _NO_EXTERNAL_TEMPERATURE = (-8000, -32768)
 
 
+def _category(device: dict[str, Any]) -> str:
+    """Category of a raw device. An Icon is known by its product id, whatever Tuya files it under:
+    the same DP numbers mean other things on it than on a head (``icon_cloud``)."""
+    pid = device.get("productId")
+    if pid == ICON_ROOM_PRODUCT:
+        return "floor_heating"
+    if pid == ICON_MODULE_PRODUCT:
+        return "other"
+    return category_of(device.get("category"))
+
+
 def external_temperature_fed(value: Any) -> bool | None:
     """Whether DP 158 / attribute 0x4015 holds a temperature; None if it is not a number."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -257,6 +273,12 @@ class DanfossDevice:
     def is_sensor(self) -> bool:
         """A Danfoss Ally room sensor (category ``wsdcg``): temperature + humidity, read only."""
         return self.category == "sensor"
+
+    @property
+    def is_floor_heating(self) -> bool:
+        """An Icon room thermostat behind a Danfoss gateway: read only, none of the head fields is
+        filled; ``icon_cloud.encode_cloud_icon_state`` reads its ``dps``."""
+        return self.category == "floor_heating"
 
     @property
     def white_label(self) -> WhiteLabelHead | None:
@@ -389,6 +411,8 @@ def _apply_dps(d: DanfossDevice, dps: dict[str, Any]) -> None:
     Split out of ``decode_device`` so the same decoding is reused to re-derive the fast-changing
     state when fresher DPs are overlaid onto an already-known device (``apply_dps_overlay``).
     """
+    if d.category == "floor_heating":
+        return  # the head DPs mean something else here
     if d.category == "sensor":
         # Danfoss Ally room sensor (014G2480, Tuya category ``wsdcg``, product ``mxzo5rhf``):
         # DP 1 ``temp_current`` (tenths of °C), DP 2 ``humidity_value`` (tenths of %), DP 4
@@ -447,7 +471,7 @@ def decode_device(device: dict[str, Any]) -> DanfossDevice:
     d = DanfossDevice(
         id=dev_id,
         name=(device.get("name") or "").strip(),
-        category=category_of(device.get("category")),
+        category=_category(device),
         product_id=device.get("productId"),
         node_id=device.get("nodeId"),
         mesh_id=device.get("meshId"),

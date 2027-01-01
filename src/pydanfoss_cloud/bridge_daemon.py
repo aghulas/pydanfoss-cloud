@@ -45,6 +45,7 @@ from .cloud_dp199 import (
     decode_pushed_sensor_dps,
 )
 from .const import (
+    ICON_PRODUCTS,
     MODE_GROUP_SETPOINT_DP,
     SETPOINT_MAX,
     SETPOINT_MIN,
@@ -642,13 +643,11 @@ class StandaloneDanfoss2MqttDaemon:
             self._head_sensors = dict(head_sensors)
         if device_rooms:
             self._head_rooms = dict(device_rooms)
-        self._friendly_of = unique_friendly_names(
-            [d for d in devices if d.is_head or d.is_sensor or d.is_relay]
-        )
+        self._friendly_of = unique_friendly_names([d for d in devices if _is_published(d)])
         for dev in devices:
             if dev.node_id:
                 self._by_node[dev.node_id] = dev
-            if dev.is_head or dev.is_sensor or dev.is_relay:
+            if _is_published(dev):
                 build_id = self.firmware.software_build_id(dev.id) if self.firmware else None
                 desc = encode_z2m_descriptor(
                     replace(dev, software_build_id=build_id) if build_id else dev
@@ -666,6 +665,8 @@ class StandaloneDanfoss2MqttDaemon:
                     desc.setdefault("danfoss", {})["set_keys"] = self.relay_set_keys_for(dev)
                 elif dev.is_sensor:
                     desc.setdefault("danfoss", {})["set_keys"] = self.sensor_set_keys_for(dev)
+                else:
+                    desc.setdefault("danfoss", {})["set_keys"] = []
                 if device_home and dev.id in device_home:
                     desc.setdefault("danfoss", {})["home_id"] = str(device_home[dev.id])
                 self._by_friendly[desc["friendly_name"]] = dev
@@ -694,7 +695,7 @@ class StandaloneDanfoss2MqttDaemon:
             self.publish_relays(relays)
 
         for dev in devices:
-            if dev.is_head or dev.is_sensor or dev.is_relay:
+            if _is_published(dev):
                 self.publish_device(dev)
 
         self._publish_structure(devices)
@@ -943,6 +944,8 @@ class StandaloneDanfoss2MqttDaemon:
             if dev is None:
                 _LOGGER.debug("danfoss2mqtt: push for unknown head %s - ignored", cid)
                 return None
+            if dev.product_id in ICON_PRODUCTS:
+                return None  # a push is decoded as a head's or a sensor's
             if not dev.is_head:
                 pushed = decode_pushed_sensor_dps(dps) if dev.is_sensor else {}
             overlay = self._cloud_overlay.setdefault(dev.id, HeadOverlay())
@@ -1087,6 +1090,10 @@ def _group_setpoint_dps(setpoint_c: float, mode: str | None) -> dict[str, int]:
     return {str(dp): encoded for dp in dps_nums}
 
 
+def _is_published(dev: DanfossDevice) -> bool:
+    return dev.is_head or dev.is_sensor or dev.is_relay or dev.is_floor_heating
+
+
 async def _build_rooms(client: CloudClient, devices: list[DanfossDevice]) -> list[RoomState] | None:
     """Aggregate the account's rooms (Tuya groups) from the freshly polled ``devices``.
 
@@ -1100,7 +1107,14 @@ async def _build_rooms(client: CloudClient, devices: list[DanfossDevice]) -> lis
         _LOGGER.warning("danfoss2mqtt: could not read rooms this cycle", exc_info=True)
         return None
     by_id = {d.id: d for d in devices}
-    return [aggregate_room(room, [by_id[m] for m in room.members if m in by_id]) for room in groups]
+    out = []
+    for room in groups:
+        members = [by_id[m] for m in room.members if m in by_id]
+        # Icon rooms are read only: published as a room, they would get a thermostat and a schedule.
+        if room.pid in ICON_PRODUCTS or any(d.is_floor_heating for d in members):
+            continue
+        out.append(aggregate_room(room, members))
+    return out
 
 
 async def _build_holidays(client: CloudClient) -> dict[str, Any] | None:
@@ -1841,6 +1855,9 @@ async def async_run_bridge(
         task.add_done_callback(_done)
 
     async def _apply_set(dev: DanfossDevice, payload: dict[str, Any]) -> None:
+        if dev.product_id in ICON_PRODUCTS:
+            _LOGGER.warning("danfoss2mqtt: /set for %s ignored: Icon is read only", dev.id)
+            return
         if dev.is_sensor:
             if SENSOR_ROOM_KEY in payload:
                 await _apply_sensor_room(dev, payload[SENSOR_ROOM_KEY])

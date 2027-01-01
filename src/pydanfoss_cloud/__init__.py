@@ -42,6 +42,7 @@ from .icon import (
     is_icon_descriptor,
     update_icon_descriptor,
 )
+from .icon_cloud import encode_cloud_icon_state
 from .keys import GatewayKey, async_fetch_gateway_keys
 from .messages import DanfossMessage, parse_messages
 from .room_coordinator import RoomCoordinator
@@ -142,6 +143,7 @@ __all__ = [
     "encode_z2m_descriptor",
     "encode_z2m_set_command",
     "encode_z2m_state",
+    "encode_cloud_icon_state",
     "is_icon_descriptor",
     "mqtt_dp_open",
     "mqtt_write_value",
