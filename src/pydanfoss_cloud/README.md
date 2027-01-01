@@ -62,6 +62,32 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **Next** — `room_control` / `room_coordinator` / `room_store`: with `propagate_window_open`, a head told
+  that a window is open is followed until it is read back clear. The order to clear was sent once: a head
+  that was offline, that lost the message, or whose window closed while the coordinator was stopped kept
+  `external_open`. No new option.
+  - An order not confirmed is sent again after 5 min, 15 min, then every hour, and when the head comes back
+    online (never twice within 5 min). "Open" is not repeated once the head has shown it,
+    restarts included, nor to a head in covered-radiator mode, which may never show it.
+  - The heads driven are kept in the room store (`windows`) before they are written, and taken over after a
+    restart. The 30 min cap counts from the opening, restarts included. After a restart, a head that saw the
+    window and has not reported yet counts as open, until the cap or until it leaves Zigbee2MQTT. Past the
+    cap it no longer holds the room: another head can start a new opening, the silent one cannot until it has
+    closed.
+  - A head that already reports `external_open`, and that the coordinator did not drive, is no longer written:
+    it was cleared at the end of the opening, which undid the user's own automation.
+  - `max_writes_per_tick` delays these writes and no longer loses any; they go before the other writes of
+    the tick.
+  - With a full disk, no head is told "open"; clearing goes on. The error is logged once for each room, until
+    a save succeeds.
+  - Unchanged: a room disarmed, or the option turned off, gets no clean-up write. Its heads are then
+    forgotten, and so is a head taken out of the room. A head left in `external_open` by an older version is
+    not known either: clear it by hand. An older version drops the record.
+  - Limit: an automation that sets a head which has not reported its window yet (just after a restart), or a
+    head already driven, cannot be told apart: that head is cleared at the end of the opening.
+  - Limit: a head that never showed `external_open` is taken as clear at its first window report a minute or
+    more after the order, which may only be the state Zigbee2MQTT remembers.
+  Synthetic tests only: not tried on a real head yet.
 - **0.25.0** — `icon_cloud` (new), `decode`, `client`, `bridge_daemon`: Danfoss Icon floor heating
   behind a **Danfoss gateway**, **read only**. Its room thermostat could pass for a radiator head,
   with settings read wrong: DP 116 is a head's window detection and an Icon's highest floor

@@ -12,7 +12,8 @@ Pure state trackers with injectable timestamps (no MQTT, no threads, no network)
   head at most once an hour and three times in a row, then stops and flags it as drifting.
 - **Stage 7 (Open window across a room)** via :class:`WindowPropagationTracker`: when a member
   reports an internal open window, sets ``window_open_external`` on the other members until it
-  closes or a maximum duration elapses.
+  closes or a maximum duration elapses. Each head driven is followed until it is read back clear,
+  across a lost message, an offline head or a restart.
 """
 
 from __future__ import annotations
@@ -23,12 +24,13 @@ from datetime import datetime
 from typing import Any
 
 from .decode import DanfossDevice
-from .room_store import CoordinatorRoom, normalize_address
+from .room_store import CoordinatorRoom, RoomWindow, normalize_address
 from .room_view import (
     expected_scheduled_setpoint,
     member_drift_keys,
     within_schedule_transition_grace,
 )
+from .write_job import parse_iso_datetime
 from .z2m_contract import encode_z2m_set_command
 
 # Stage 3 — External sensor timing (§3, §5.6)
@@ -58,6 +60,8 @@ RECONCILE_MAX_ATTEMPTS = 3  # at most 3 times in a row
 
 # Stage 7 — Open window across a room (§5.7)
 WINDOW_OPEN_MAX_DURATION_S = 1800.0  # 30 min safety cap
+WINDOW_RETRY_DELAYS_S = (300.0, 900.0, 3600.0)  # the last one repeats (§5.8: 5 min at least)
+WINDOW_ECHO_S = 60.0  # a report this soon after a write may only repeat what was known before
 
 
 @dataclass
@@ -419,15 +423,79 @@ def _build_reconcile_payload(
 
 
 @dataclass
+class _DrivenHead:
+    """A head we wrote ``window_open_external`` to (or are about to), until it reads back clear."""
+
+    wanted: bool
+    written: bool = False  # at least once, in either direction
+    # Its own detection was open when it was cleared: no source until that one ends (anti-loop).
+    was_open: bool = False
+    done: bool = False  # reported open once for this opening: not sent again
+    # The write of the current ``wanted``:
+    attempts: int = 0
+    next_at: float | None = None  # None: now
+    sent_at: float | None = None
+    matched_before: bool = False
+    reported_at: float | None = None  # last window report since that write
+
+    def want(self, wanted: bool) -> None:
+        self.wanted = wanted
+        self.done = False
+        self.attempts = 0
+        self.next_at = self.sent_at = self.reported_at = None
+
+    def sent(self, *, now: float, matched_before: bool) -> None:
+        delay = WINDOW_RETRY_DELAYS_S[min(self.attempts, len(WINDOW_RETRY_DELAYS_S) - 1)]
+        self.written = True
+        self.attempts += 1
+        self.next_at = now + delay
+        self.sent_at = now
+        self.matched_before = matched_before
+        self.reported_at = None
+
+    def confirmed(self, dev: DanfossDevice) -> bool:
+        """A report received after the write shows the wanted state."""
+        if self.sent_at is None or self.reported_at is None or not dev.online:
+            return False
+        if self.matched_before and self.reported_at - self.sent_at < WINDOW_ECHO_S:
+            return False  # may only be what Zigbee2MQTT remembered, sent again with the write
+        return _window_matches(dev, self.wanted)
+
+
+def _window_matches(dev: DanfossDevice, wanted: bool) -> bool:
+    if wanted:
+        # ``open`` is the head's own detection, not an answer to us.
+        return dev.window_open is True and dev.window_open_internal != "open"
+    return dev.window_open is False
+
+
+def _own_window_open(dev: DanfossDevice | None) -> bool:
+    """Open, and not only because it was told so."""
+    return (
+        dev is not None and dev.window_open is True and dev.window_open_internal != "external_open"
+    )
+
+
+@dataclass
 class _RoomWindowState:
     started_at: float | None = None
+    since: str | None = None  # ``started_at`` on the wall clock, for the store
     expired: bool = False
-    driven_heads: set[str] = field(default_factory=set)
-    clearing_heads: set[str] = field(default_factory=set)
+    heads: dict[str, _DrivenHead] = field(default_factory=dict)
+    sources: set[str] = field(default_factory=set)
+    # Sources known from the store only: they have reported nothing since the restart.
+    remembered: set[str] = field(default_factory=set)
+    # Sources still silent when the cap was reached. They block nothing, but one that reports open
+    # without having closed is still in that opening: it does not start another.
+    spent: set[str] = field(default_factory=set)
 
 
 class WindowPropagationTracker:
-    """Tracks Stage 7 cross-room open-window propagation (``window_open_external``, §5.7)."""
+    """Tracks Stage 7 cross-room open-window propagation (``window_open_external``, §5.7).
+
+    :meth:`update_room` decides, :meth:`due_writes` gives what to send now. Between the two the
+    caller stores :meth:`record`, so that no head is told "open" without a trace on disk.
+    """
 
     def __init__(self, *, max_duration_s: float = WINDOW_OPEN_MAX_DURATION_S) -> None:
         self._max_duration_s = max_duration_s
@@ -436,72 +504,175 @@ class WindowPropagationTracker:
     def drop_room(self, room_id: str) -> None:
         self._rooms.pop(room_id, None)
 
-    def _clear_driven(
-        self,
-        state: _RoomWindowState,
-        by_norm: dict[str, DanfossDevice],
-    ) -> list[tuple[DanfossDevice, dict[str, Any]]]:
-        writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
-        for norm in list(state.driven_heads):
-            dev = by_norm.get(norm)
-            if dev is not None and dev.online:
-                writes.append((dev, encode_z2m_set_command(window_open_external=False)))
-                if dev.window_open is True:
-                    state.clearing_heads.add(norm)
-            state.driven_heads.discard(norm)
-        return writes
+    def record(self, room_id: str) -> RoomWindow | None:
+        """What a restart must know of ``room_id``; ``None`` when nothing is driven."""
+        state = self._rooms.get(room_id)
+        # An opening that reached the cap is kept until it ends: a restart must not start it again.
+        if state is None or not (state.heads or state.expired or state.spent):
+            return None
+        return RoomWindow(
+            state.since,
+            tuple(sorted(state.sources)),
+            tuple(state.heads),
+            shown=tuple(addr for addr, head in state.heads.items() if head.done),
+            spent=tuple(sorted(state.spent)),
+        )
 
-    def evaluate_room(
+    def restore(self, room_id: str, window: RoomWindow, *, now: float, wall: datetime) -> None:
+        """Take over the heads driven before a restart."""
+        state = _RoomWindowState(spent=set(window.spent))
+        if window.since is not None:
+            since = parse_iso_datetime(window.since, default_tz=wall.tzinfo)
+            state.started_at = now - max(0.0, (wall - since).total_seconds())
+            state.since = window.since
+            state.remembered = set(window.sources)
+        for addr in window.heads:
+            # A source that is also driven was being cleared: it must still count as a source.
+            head = state.heads[addr] = _DrivenHead(wanted=addr not in window.sources)
+            # As if just written: a head still wanted open is not written again at once.
+            head.sent(now=now, matched_before=False)
+            head.done = addr in window.shown
+        self._rooms[room_id] = state
+
+    def note_report(self, head_addr: str, now: float) -> None:
+        """Record that a head's state message carried its window state (even unchanged)."""
+        addr = normalize_address(head_addr)
+        for state in self._rooms.values():
+            if addr in state.heads:
+                state.heads[addr].reported_at = now
+
+    def update_room(
         self,
         room: CoordinatorRoom,
         members: Sequence[DanfossDevice],
         *,
         now: float,
-    ) -> list[tuple[DanfossDevice, dict[str, Any]]]:
+        wall: datetime,
+    ) -> None:
         by_norm = {normalize_address(d.id): d for d in members}
         state = self._rooms.setdefault(room.room_id, _RoomWindowState())
+        addresses = [normalize_address(a) for a in room.members]
 
-        for norm in list(state.clearing_heads):
-            dev = by_norm.get(norm)
-            if dev is None or dev.window_open is not True:
-                state.clearing_heads.discard(norm)
-
-        internal_open: set[str] = set()
-        for addr in room.members:
-            norm = normalize_address(addr)
-            dev = by_norm.get(norm)
-            if (
-                dev is not None
-                and dev.online
-                and dev.window_open is True
-                and dev.window_open_internal != "external_open"
-                and norm not in state.driven_heads
-                and norm not in state.clearing_heads
-            ):
-                internal_open.add(norm)
-
-        if not internal_open:
-            state.started_at = None
-            state.expired = False
-            return self._clear_driven(state, by_norm)
-
-        if state.started_at is None:
-            state.started_at = now
-        if not state.expired and (now - state.started_at) >= self._max_duration_s:
-            state.expired = True
-
-        if state.expired:
-            return self._clear_driven(state, by_norm)
-
-        writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
-        for addr in room.members:
-            norm = normalize_address(addr)
-            if norm in internal_open or norm in state.driven_heads:
+        for norm, head in list(state.heads.items()):
+            if norm not in addresses:
+                del state.heads[norm]  # out of the room: no longer ours to write
                 continue
             dev = by_norm.get(norm)
-            if dev is not None and dev.online:
-                state.clearing_heads.discard(norm)
-                writes.append((dev, encode_z2m_set_command(window_open_external=True)))
-                state.driven_heads.add(norm)
+            if dev is None:
+                continue
+            if not _own_window_open(dev):
+                head.was_open = False
+            if head.confirmed(dev):
+                if head.wanted:
+                    head.done = True
+                else:
+                    del state.heads[norm]
 
+        # A head missing while others are known has left Zigbee2MQTT (the list comes as a whole).
+        here = {norm for norm in addresses if norm in by_norm or not by_norm}
+        state.spent = {
+            norm
+            for norm in state.spent & here
+            if (dev := by_norm.get(norm)) is None
+            or dev.window_open is None
+            or _own_window_open(dev)
+        }
+        # A source from before the restart still counts while it is silent, until the cap.
+        state.remembered = {
+            norm
+            for norm in (state.remembered & here) - state.spent
+            if (dev := by_norm.get(norm)) is None or (dev.online and dev.window_open is None)
+        }
+        reporting = {
+            norm
+            for norm in addresses
+            if (dev := by_norm.get(norm)) is not None
+            and dev.online
+            and _own_window_open(dev)
+            and self._may_be_source(state.heads.get(norm), dev)
+        }
+        if state.started_at is not None and now - state.started_at >= self._max_duration_s:
+            state.expired = True
+            state.spent |= state.remembered
+            state.remembered = set()
+        state.sources = reporting | state.remembered
+
+        if not state.sources:
+            state.started_at = state.since = None
+            state.expired = False
+        elif state.started_at is None:
+            state.started_at = now
+            state.since = wall.isoformat(timespec="seconds")
+        if state.sources and state.sources <= state.spent:
+            state.expired = True
+
+        if not state.sources or state.expired:
+            for norm, head in list(state.heads.items()):
+                if not head.written:
+                    del state.heads[norm]
+                elif head.wanted:
+                    head.want(False)
+                    head.was_open = _own_window_open(by_norm.get(norm))
+            return
+        if not reporting:
+            return
+
+        for norm in addresses:
+            dev = by_norm.get(norm)
+            if norm in reporting or dev is None:
+                continue
+            driven = state.heads.get(norm)
+            if driven is not None:
+                if not driven.wanted:
+                    driven.want(True)
+            elif dev.online and dev.window_open_internal != "external_open":
+                # One already in ``external_open`` is driven by somebody else: never ours to clear.
+                state.heads[norm] = _DrivenHead(wanted=True)
+
+    @staticmethod
+    def _may_be_source(head: _DrivenHead | None, dev: DanfossDevice) -> bool:
+        if head is None:
+            return True
+        # Cleared, closed since, and now open by its own detection.
+        return not head.wanted and not head.was_open and dev.window_open_internal == "open"
+
+    def due_writes(
+        self,
+        room_id: str,
+        members: Sequence[DanfossDevice],
+        *,
+        now: float,
+        may_open: bool = True,
+        limit: int | None = None,
+    ) -> list[tuple[DanfossDevice, dict[str, Any]]]:
+        """The writes to send now, at most ``limit``. Those returned count as sent, no others."""
+        state = self._rooms.get(room_id)
+        if state is None:
+            return []
+        # "Open" needs a head that reports it now, not one remembered from before a restart.
+        may_open = may_open and bool(state.sources - state.remembered)
+        by_norm = {normalize_address(d.id): d for d in members}
+        writes: list[tuple[DanfossDevice, dict[str, Any]]] = []
+        for norm, head in state.heads.items():
+            dev = by_norm.get(norm)
+            if dev is None or head.done or (head.wanted and not may_open):
+                continue
+            if not dev.online:
+                if head.sent_at is not None and head.next_at is not None:
+                    # Tried as soon as it is back, but never twice within the shortest delay.
+                    head.next_at = min(head.next_at, head.sent_at + WINDOW_RETRY_DELAYS_S[0])
+                continue
+            if head.next_at is not None and now < head.next_at:
+                continue
+            if head.sent_at is not None and (
+                # Its own detection holds it: nothing to gain, and nothing proved, until it closes.
+                dev.window_open_internal == "open"
+                # May never show it, by its mode: one try for each opening.
+                or (head.wanted and dev.radiator_covered is True)
+            ):
+                continue
+            if limit is not None and len(writes) >= limit:
+                break
+            writes.append((dev, encode_z2m_set_command(window_open_external=head.wanted)))
+            head.sent(now=now, matched_before=_window_matches(dev, head.wanted))
         return writes
