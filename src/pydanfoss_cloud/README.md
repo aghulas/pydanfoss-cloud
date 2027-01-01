@@ -62,7 +62,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
-- **Next** — `bridge_daemon`, `bridge_health`, `client`, `z2m_contract`, `rooms`, `install_material` (new):
+- **0.26.0** — `bridge_daemon`, `bridge_health`, `client`, `z2m_contract`, `rooms`, `install_material` (new):
   preheating shown, calmer outages, no more keys to type.
   - Preheating: `danfoss2mqtt` publishes `preheat_status` on a head (DP 123, only when known) and
     `preheating` on each room of `bridge/rooms` and `bridge/rooms_by_id`: true when one online head both
@@ -89,7 +89,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
     the bridge.
   Synthetic tests only: none of this was tried on a real account or a real head, a full login with the
   derived keys included.
-- **Next**, rooms — `room_control` / `room_coordinator` / `room_store`: with `propagate_window_open`, a head told
+- **0.26.0**, rooms — `room_control` / `room_coordinator` / `room_store`: with `propagate_window_open`, a head told
   that a window is open is followed until it is read back clear. The order to clear was sent once: a head
   that was offline, that lost the message, or whose window closed while the coordinator was stopped kept
   `external_open`. No new option.
