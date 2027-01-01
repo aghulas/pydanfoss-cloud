@@ -20,6 +20,9 @@ refuse a member already owned by another room.
 Runtime arming: the store also keeps the set of rooms armed **at run time** (``room/arm``), so an
 arming survives a restart without touching the add-on's ``armed_rooms`` option. The coordinator's
 effective armed set is that option **union** this set; deleting a room drops its runtime arming.
+
+Open windows: the heads the coordinator itself told that a window is open (:class:`RoomWindow`), so
+that after a restart it clears those and no others.
 """
 
 from __future__ import annotations
@@ -298,6 +301,52 @@ class RoomTransition(RoomHold):
         )
 
 
+@dataclass(frozen=True)
+class RoomWindow:
+    """The open window of a room, as far as this coordinator drives it (``propagate_window_open``).
+
+    - ``since``: when the opening was seen (ISO), or ``None`` once it is over.
+    - ``sources``: the heads that saw it themselves.
+    - ``heads``: the heads we wrote ``window_open_external`` to and that are not read back clear.
+    - ``shown``: those of ``heads`` that have reported it open once.
+    - ``spent``: heads silent since an opening that reached its maximum duration.
+
+    All addresses are normalized.
+    """
+
+    since: str | None = None
+    sources: tuple[str, ...] = ()
+    heads: tuple[str, ...] = ()
+    shown: tuple[str, ...] = ()
+    spent: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "since": self.since,
+            "sources": list(self.sources),
+            "heads": list(self.heads),
+            "shown": list(self.shown),
+            "spent": list(self.spent),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> RoomWindow:
+        """Never raises: what cannot be read is left out, and a head left out is not touched."""
+
+        def _addresses(value: Any) -> tuple[str, ...]:
+            items = value if isinstance(value, list) else []
+            return tuple(normalize_address(a) for a in items if isinstance(a, str) and a.strip())
+
+        since = raw.get("since")
+        sources = _addresses(raw.get("sources"))
+        try:
+            datetime.fromisoformat(since)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            since, sources = None, ()
+        heads, shown, spent = (_addresses(raw.get(key)) for key in ("heads", "shown", "spent"))
+        return cls(since, sources, heads, shown, spent)
+
+
 class RoomStore:
     """In-memory room & holiday map backed by a JSON file. All mutators persist on success.
 
@@ -311,6 +360,7 @@ class RoomStore:
         self._armed: set[str] = set()
         self._holds: dict[str, RoomHold] = {}
         self._transitions: dict[str, RoomTransition] = {}  # by room
+        self._windows: dict[str, RoomWindow] = {}  # by room
         self._batching = False
         self._unsaved = False
 
@@ -323,6 +373,7 @@ class RoomStore:
         self._armed = set()
         self._holds = {}
         self._transitions = {}
+        self._windows = {}
         if self._path is None or not self._path.exists():
             return self
         raw = self._path.read_text(encoding="utf-8").strip()
@@ -350,6 +401,13 @@ class RoomStore:
                 owed = RoomTransition.from_dict({**entry, "state": "returning"})
                 if owed.room_id in self._rooms:
                     self._transitions[owed.room_id] = owed
+        windows = data.get("windows") if isinstance(data, Mapping) else None
+        if isinstance(windows, Mapping):
+            self._windows = {
+                rid: RoomWindow.from_dict(entry)
+                for rid, entry in windows.items()
+                if rid in self._rooms and isinstance(entry, Mapping)
+            }
         armed = data.get("armed_rooms", []) if isinstance(data, Mapping) else []
         if isinstance(armed, list):
             # An arming whose room is gone (file edited by hand) is dropped, never kept dangling.
@@ -364,7 +422,7 @@ class RoomStore:
         """
         if self._batching:
             raise RuntimeError("a batch is already open")
-        names = ("_rooms", "_holidays", "_armed", "_holds", "_transitions")
+        names = ("_rooms", "_holidays", "_armed", "_holds", "_transitions", "_windows")
         before = {name: getattr(self, name).copy() for name in names} if undo else {}
         self._batching, self._unsaved = True, False
         try:
@@ -402,7 +460,9 @@ class RoomStore:
             payload["holds"] = [h.to_dict() for h in self._holds.values()]
         if self._transitions:
             payload["transitions"] = [t.to_dict() for t in self._transitions.values()]
-        owes = bool(self._holds or self._transitions)
+        if self._windows:
+            payload["windows"] = {rid: w.to_dict() for rid, w in self._windows.items()}
+        owes = bool(self._holds or self._transitions or self._windows)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, indent=2, sort_keys=True))
@@ -559,6 +619,7 @@ class RoomStore:
         del self._rooms[room_id]
         self._armed.discard(room_id)
         self._transitions.pop(room_id, None)
+        self._windows.pop(room_id, None)
         self.save()
 
     # --- runtime arming -------------------------------------------------------------------------
@@ -586,6 +647,9 @@ class RoomStore:
         removed = [rid for rid in ids if rid in self._armed]
         if removed:
             self._armed.difference_update(removed)
+            for rid in removed:
+                # Left as they are: armed again later, the room must not clear them.
+                self._windows.pop(rid, None)
             self.save()
         return removed
 
@@ -719,6 +783,26 @@ class RoomStore:
     def drop_transition(self, room_id: str) -> None:
         if self._transitions.pop(room_id, None) is not None:
             self.save()
+
+    # --- open windows --------------------------------------------------------------------------
+
+    def windows(self) -> dict[str, RoomWindow]:
+        return dict(self._windows)
+
+    def set_window(self, room_id: str, window: RoomWindow | None) -> None:
+        """Record the heads driven in a room; nothing changes in memory if it cannot be saved."""
+        before = self._windows.copy()
+        if before.get(room_id) == window:
+            return
+        if window is None:
+            del self._windows[room_id]
+        else:
+            self._windows[room_id] = window
+        try:
+            self.save()
+        except OSError:
+            self._windows = before
+            raise
 
     # --- helpers -------------------------------------------------------------------------------
 

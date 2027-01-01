@@ -124,6 +124,9 @@ Every write stage is **closed by default**:
     `window_open_external` propagation with max-duration cap. A head in covered-radiator mode may
     ignore it: the log warns, and `bridge/rooms` lists such heads in `window_blind_heads` (with or
     without this option, as their own window detection is disabled too).
+    Each head told "open" is followed until it is read back clear, across lost messages, offline
+    heads and restarts. A head that already reports `external_open` when the window opens is left to
+    whatever set it. Not tried on a real head yet.
   - `--detect-schedule-loss` (`DANFOSS_DETECT_SCHEDULE_LOSS`): reads (`/get`, never `/set`) a head
     that may have restarted and publishes the heads without a schedule on `bridge/schedule_watch`.
     See [`docs/schedule-watch.md`](docs/schedule-watch.md). A real loss has not been tried yet.

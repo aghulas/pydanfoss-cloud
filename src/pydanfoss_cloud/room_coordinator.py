@@ -430,6 +430,7 @@ class RoomCoordinator:
         # Rooms whose holiday edge was just decided, until it is stored.
         self._edges_begun: list[str] = []
         self._windows = WindowPropagationTracker(max_duration_s=window_open_max_duration_s)
+        self._window_unsaved: set[str] = set()  # rooms whose failed save is already logged
 
         # Boiler relay SHADOW MODE (read only, on by default: it only reads the local broker). Its
         # devices live in the shadow's own copy, never in ``_fleet``, so a cloud head or relay read
@@ -546,6 +547,7 @@ class RoomCoordinator:
                     "stay closed: %s",
                     runtime_armed,
                 )
+        self._restore_windows()
         self._tx.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
         # Reference for a reconnection seen by the first tick, set before subscribing: without it
         # that tick would forget every input, the retained states just delivered included.
@@ -585,6 +587,46 @@ class RoomCoordinator:
                 daemon=True,
             )
             self._tick_thread.start()
+
+    def _restore_windows(self) -> None:
+        """Take over the heads told "open" before a restart, where windows are still propagated.
+
+        Elsewhere they are left as they are and forgotten, as when a room is disarmed: turned on
+        again much later, the option could otherwise clear what an automation has set since.
+        """
+        now, wall = self._now(), self._wall_now()
+        with self._lock:
+            for room_id, window in self._store.windows().items():
+                if self._propagate_window_open and room_id in self._armed_rooms:
+                    self._windows.restore(room_id, window, now=now, wall=wall)
+                    continue
+                try:
+                    self._store.set_window(room_id, None)
+                except OSError:
+                    _LOGGER.exception("room coordinator: open window of %s not dropped", room_id)
+
+    def _window_writes_locked(
+        self,
+        room: CoordinatorRoom,
+        members: Sequence[DanfossDevice],
+        *,
+        now: float,
+        wall: datetime,
+        limit: int | None = None,
+    ) -> list[tuple[DanfossDevice, dict[str, Any]]]:
+        """Stage 7B for one room: decide, save, then give the writes. Caller holds the lock."""
+        self._windows.update_room(room, members, now=now, wall=wall)
+        saved = True
+        try:
+            self._store.set_window(room.room_id, self._windows.record(room.room_id))
+            self._window_unsaved.discard(room.room_id)
+        except OSError:
+            # Nothing would clear a head after a restart: none is told "open" until it is stored.
+            saved = False
+            if room.room_id not in self._window_unsaved:  # tried again at every tick
+                self._window_unsaved.add(room.room_id)
+                _LOGGER.exception("room coordinator: open window of %s not saved", room.room_id)
+        return self._windows.due_writes(room.room_id, members, now=now, may_open=saved, limit=limit)
 
     def stop(self) -> None:
         """Stop running workers, send -8000 for active load mean (§5.6), clear heat demand."""
@@ -644,6 +686,18 @@ class RoomCoordinator:
                 if room.room_id not in self._armed_rooms:
                     continue
                 members = self._members_of(room.members)
+                if self._propagate_window_open:
+                    window_writes.extend(
+                        self._window_writes_locked(
+                            room,
+                            members,
+                            now=mono,
+                            wall=wall,
+                            limit=self._max_writes_per_tick - len(window_writes)
+                            if self._max_writes_per_tick > 0
+                            else None,
+                        )
+                    )
                 held_open = self._store.open_hold(room.room_id) is not None
                 if (
                     room.settings_pending
@@ -692,13 +746,12 @@ class RoomCoordinator:
                     reconcile_writes.extend(
                         self._reconcile.evaluate_room(held, members_due, now=mono, wall_now=wall)
                     )
-                if self._propagate_window_open:
-                    window_writes.extend(self._windows.evaluate_room(room, members, now=mono))
 
         for room, members in pending_settings:
             self._start_pending_settings_job(room, members)
 
-        all_writes = telemetry_writes + reconcile_writes + window_writes
+        # Windows first: they already fit the limit, so a head that owes a clear is never cut.
+        all_writes = window_writes + telemetry_writes + reconcile_writes
         if self._max_writes_per_tick > 0:
             all_writes = all_writes[: self._max_writes_per_tick]
         self._publish_writes(all_writes)
@@ -1071,6 +1124,8 @@ class RoomCoordinator:
                 self._telemetry.note_sensor_seen(key, now)
             elif payload.get("load_estimate") is not None:
                 self._telemetry.note_load_seen(key, now)
+            if "window_open_internal" in payload or "window_open" in payload:
+                self._windows.note_report(key, now)
 
             self._state_seq[key] = self._state_seq.get(key, 0) + 1
             self._state_cv.notify_all()
@@ -1112,7 +1167,9 @@ class RoomCoordinator:
                     )
                 )
             if self._propagate_window_open and is_member:
-                writes.extend(self._windows.evaluate_room(room, members, now=now))
+                writes.extend(
+                    self._window_writes_locked(room, members, now=now, wall=self._wall_now())
+                )
         return writes
 
     def _ingest_availability(self, friendly: str, raw: str | bytes) -> None:
