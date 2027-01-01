@@ -62,6 +62,20 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.25.0** — `icon_cloud` (new), `decode`, `client`, `bridge_daemon`: Danfoss Icon floor heating
+  behind a **Danfoss gateway**, **read only**. Its room thermostat could pass for a radiator head,
+  with settings read wrong: DP 116 is a head's window detection and an Icon's highest floor
+  temperature. Both Icon products are now known by their product id.
+  - `CloudClient` refuses the weekly schedule, the setpoint and the settings of an Icon, room or
+    thermostat. When the cloud gives no product for a room, its devices are read first. Holidays
+    are **not** blocked: leave the Icon rooms out of `room_ids` to keep them unchanged.
+  - `danfoss2mqtt` publishes each thermostat as model `Icon`: room and floor temperature, setpoint,
+    output, battery. `/set` does nothing. Icon rooms are left out of `bridge/rooms`.
+  - The setpoint is given only when DP 16 and the current mode's own setpoint agree, the output only
+    when the thermostat says whether it heats or cools.
+  - **Not tried on real hardware**: no Icon at hand. The product ids and the meaning of the DPs come
+    from the notes of one owner, Virki (<https://github.com/Virki-Workspace/danfoss-ally-is-tuya>).
+    The newer Icon2 thermostat may have another product id, and is not covered.
 - **0.24.2** — `room_coordinator` / `room_hold` / `room_store`: when a room already put back on its schedule
   by a request leaves a holiday (end, cancellation, edit), its heads are checked, with a read (`/get`), and
   those not on their schedule get it and are followed. In 0.24.1 nothing was done for such a room: a head

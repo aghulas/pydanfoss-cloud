@@ -81,6 +81,12 @@ SETPOINT_STEP = 0.5
 WRITE_VERIFIED_MODELS = ("radiator thermostat", "icon2 rt")
 WRITE_VERIFIED_PRODUCTS = ("03wvrwpv",)  # Danfoss Ally thermostatic head
 
+# Danfoss Icon floor heating behind an Ally gateway. Product ids from one owner's published notes
+# (see ``icon_cloud``): read only, and never taken for a radiator head.
+ICON_ROOM_PRODUCT = "n7dtaka8"  # room thermostat (Icon RT)
+ICON_MODULE_PRODUCT = "mn0tq0tl"  # controller (Icon Zigbee module)
+ICON_PRODUCTS = frozenset({ICON_ROOM_PRODUCT, ICON_MODULE_PRODUCT})
+
 
 class WhiteLabelHead(NamedTuple):
     """A Danfoss Ally head sold under another brand, as Zigbee2MQTT describes it."""
