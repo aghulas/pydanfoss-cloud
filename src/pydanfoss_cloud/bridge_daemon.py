@@ -19,7 +19,6 @@ import contextlib
 import json
 import logging
 import os
-import secrets
 import signal
 import threading
 import time
@@ -28,7 +27,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from .bridge_health import CLOUD_TOPIC, START_RETRIES, FleetMemory, ReadHealth, stale_after
+from .bridge_health import (
+    CLOUD_TOPIC,
+    REASON_CLOUD,
+    START_RETRIES,
+    FleetMemory,
+    ReadHealth,
+    failure_reason,
+    stale_after,
+)
 from .client import (
     CloudAuthError,
     CloudClient,
@@ -69,6 +76,7 @@ from .head_settings import (
     allowed_setting_keys,
     setting_dps,
 )
+from .install_material import app_sign_key, derive_ch_key, generate_device_id
 from .keys import async_fetch_gateway_keys
 from .mqtt_client import (
     STATE_REFUSED,
@@ -185,7 +193,7 @@ def ensure_device_id(state_dir: Path) -> str:
         if existing:
             return existing
     state_dir.mkdir(parents=True, exist_ok=True)
-    generated = secrets.token_hex(22)
+    generated = generate_device_id()
     id_file.write_text(f"{generated}\n", encoding="utf-8")
     with contextlib.suppress(OSError):
         id_file.chmod(0o600)
@@ -742,16 +750,24 @@ class StandaloneDanfoss2MqttDaemon:
     def _publish_rooms(self, *, always: bool = False, temperatures: bool = False) -> None:
         """Publish ``bridge/rooms`` and ``bridge/rooms_by_id`` from the heads as last published.
 
-        Without ``always``, only if a room's online flag, mode, setpoints or heating changed: a
-        temperature alone waits for the next poll (which asks for ``temperatures`` even when it
-        fails), or each report would resend every room.
+        Without ``always``, only if a room's online flag, mode, setpoints, heating or preheating
+        changed: a temperature alone waits for the next poll (which asks for ``temperatures`` even
+        when it fails), or each report would resend every room.
         """
         if not always and not self._last_rooms:
             return  # never read: the topic may hold the rooms of an earlier run
         now = time.monotonic()
         rooms = [self._room_now(r, now) for r in self._last_rooms]
         shown = {
-            r.group_id: (r.online, r.mode, r.setpoint, r.heating, dict(r.setpoints)) for r in rooms
+            r.group_id: (
+                r.online,
+                r.mode,
+                r.setpoint,
+                r.heating,
+                r.preheating,
+                dict(r.setpoints),
+            )
+            for r in rooms
         }
         if not (always or temperatures) and shown == self._room_shown:
             return
@@ -769,6 +785,7 @@ class StandaloneDanfoss2MqttDaemon:
                 "setpoints": dict(r.setpoints),
                 "mode": r.mode,
                 "heating": r.heating,
+                "preheating": r.preheating,
                 "sensor": r.sensor,
             }
             for r in rooms
@@ -1094,17 +1111,21 @@ def _is_published(dev: DanfossDevice) -> bool:
     return dev.is_head or dev.is_sensor or dev.is_relay or dev.is_floor_heating
 
 
-async def _build_rooms(client: CloudClient, devices: list[DanfossDevice]) -> list[RoomState] | None:
+async def _build_rooms(
+    client: CloudClient, devices: list[DanfossDevice], *, quiet: bool = False
+) -> list[RoomState] | None:
     """Aggregate the account's rooms (Tuya groups) from the freshly polled ``devices``.
 
     Returns ``None`` (leave ``bridge/rooms`` untouched this cycle) if the room read fails, so a
     transient rooms hiccup never loses the device publish. Heads absent from this poll are simply
-    not aggregated; an empty account still yields ``[]`` so the topic is published.
+    not aggregated; an empty account still yields ``[]`` so the topic is published. ``quiet``: the
+    last read failed too, and was already said.
     """
     try:
         groups = await client.async_list_room_groups()
-    except CloudError:
-        _LOGGER.warning("danfoss2mqtt: could not read rooms this cycle", exc_info=True)
+    except CloudError as err:
+        level = logging.DEBUG if quiet else logging.WARNING
+        _LOGGER.log(level, "danfoss2mqtt: could not read rooms this cycle: %s", err)
         return None
     by_id = {d.id: d for d in devices}
     out = []
@@ -1117,7 +1138,7 @@ async def _build_rooms(client: CloudClient, devices: list[DanfossDevice]) -> lis
     return out
 
 
-async def _build_holidays(client: CloudClient) -> dict[str, Any] | None:
+async def _build_holidays(client: CloudClient, *, quiet: bool = False) -> dict[str, Any] | None:
     """Per-home holiday state keyed by home gid (``bridge/holidays`` contract §3), or ``None``.
 
     The Companion ingests ``bridge/holidays`` as a dict ``{gid: {...}}``; ``async_list_holidays``
@@ -1125,8 +1146,9 @@ async def _build_holidays(client: CloudClient) -> dict[str, Any] | None:
     """
     try:
         items = await client.async_list_holidays()
-    except CloudError:
-        _LOGGER.warning("danfoss2mqtt: could not read holidays this cycle", exc_info=True)
+    except CloudError as err:
+        level = logging.DEBUG if quiet else logging.WARNING
+        _LOGGER.log(level, "danfoss2mqtt: could not read holidays this cycle: %s", err)
         return None
     return {str(h["gid"]): h for h in items if h.get("gid") is not None}
 
@@ -1540,7 +1562,7 @@ async def build_cloud_mqtt_listener(
         except CloudError as err:
             if isinstance(err, CloudAuthError):
                 daemon.listener_logged_in = True  # refused: not asked again and again
-            _LOGGER.warning("cloud-mqtt listener: login failed; skipped", exc_info=True)
+            _LOGGER.warning("cloud-mqtt listener: login failed; skipped (%s)", err)
             return None
         ident = client.mqtt_identity
         sess = client.session
@@ -1784,7 +1806,7 @@ async def async_run_bridge(
             password=config.password or "",
             country_code=config.country_code,
             sign_key=config.sign_key or "",
-            device_id=config.device_id or secrets.token_hex(22),
+            device_id=config.device_id or generate_device_id(),
             ch_key=config.ch_key or "",
             region=config.region,
             sid=stored.sid if stored else None,
@@ -1792,6 +1814,7 @@ async def async_run_bridge(
             uid=stored.uid if stored else None,
             partner_identity=stored.partner_identity if stored else None,
             device_label=config.device_label or None,
+            space_logins=True,
         )
         if stored is not None:
             _LOGGER.info("danfoss2mqtt: reusing the stored cloud session (no new login)")
@@ -2042,6 +2065,10 @@ async def async_run_bridge(
     memory = FleetMemory()
     last_holidays: dict[str, Any] = {}
     health = ReadHealth(stale_after_s=daemon.stale_after_s, started=time.monotonic())
+    incomplete_starts = 0
+    # Said once per series of failures: a cloud or network failure, an unexpected error.
+    warned = traced = False
+    no_rooms = no_holidays = False  # the last read of these gave nothing
 
     daemon.head_settings_gate = HeadSettingsGate(
         enabled=config.head_settings_writes,
@@ -2175,8 +2202,9 @@ async def async_run_bridge(
                 listed = await client.async_list_devices()
                 complete = getattr(client, "device_list_complete", True) is not False
                 if not complete and (
-                    not listed or (not announced and health.failures < START_RETRIES)
+                    not listed or (not announced and incomplete_starts < START_RETRIES)
                 ):
+                    incomplete_starts += 1
                     raise CloudError("incomplete device list")
                 devices, homes, kept = memory.merge(
                     listed,
@@ -2189,7 +2217,8 @@ async def async_run_bridge(
                         len(kept),
                     )
                 fleet[:] = devices
-                rooms = await _build_rooms(client, devices)
+                rooms = await _build_rooms(client, devices, quiet=no_rooms)
+                no_rooms = rooms is None
                 head_sensors: dict[str, str] | None = None
                 kept_homes = {homes[i] for i in kept if i in homes}
                 dev_room_map = await device_rooms.read(client, kept_homes)
@@ -2199,7 +2228,8 @@ async def async_run_bridge(
                 sensor_payload = await sensor_rooms.read(client, devices, dev_room_map)
                 if sensor_payload is not None:
                     daemon.publish_sensor_rooms(sensor_payload, kept=kept)
-                holidays = await _build_holidays(client)
+                holidays = await _build_holidays(client, quiet=no_holidays)
+                no_holidays = holidays is None
                 if holidays is not None:
                     holidays = {
                         **{g: h for g, h in last_holidays.items() if g in kept_homes},
@@ -2218,15 +2248,32 @@ async def async_run_bridge(
                     kept=kept,
                 )
                 daemon.publish_gateways(devices)
+                if health.failures:
+                    _LOGGER.info(
+                        "danfoss2mqtt: cloud read again after %d failed poll(s)", health.failures
+                    )
+                warned = traced = False
                 health.succeeded(
                     now=time.monotonic(), at=time.time(), kept=len(kept), complete=complete
                 )
                 if not announced:
                     daemon.announce_online()
                     announced = True
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception("danfoss2mqtt: poll cycle failed")
-                health.failed()
+            except Exception as err:  # noqa: BLE001
+                reason = failure_reason(err)
+                if reason is None and not traced:
+                    _LOGGER.exception("danfoss2mqtt: poll cycle failed")
+                    traced = True
+                elif reason is not None and not warned:
+                    _LOGGER.warning(
+                        "danfoss2mqtt: could not read the cloud (%s): %s",
+                        reason,
+                        err if isinstance(err, CloudError) else type(err).__name__,
+                    )
+                    warned = True
+                else:
+                    _LOGGER.debug("danfoss2mqtt: poll cycle failed again", exc_info=True)
+                health.failed(reason or REASON_CLOUD)
                 with contextlib.suppress(Exception):
                     daemon.refresh_freshness()
             try:
@@ -2327,7 +2374,10 @@ def load_bridge_config(
     ch_key = _pick("ch_key", "ch_key", "DANFOSS_CH_KEY")
     device_id = _pick("device_id", "device_id", "DANFOSS_DEVICE_ID")
     state_dir: Path | None = None
-    if username and password and sign_key and ch_key:
+    if username and password:
+        # The same for every install of the app: typed only if Danfoss ever changes them.
+        sign_key = sign_key or app_sign_key()
+        ch_key = ch_key or derive_ch_key()
         if path:
             state_dir = Path(path).resolve().parent
         elif os.environ.get("DANFOSS_STATE_DIR"):
