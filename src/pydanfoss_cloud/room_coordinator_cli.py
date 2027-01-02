@@ -48,7 +48,6 @@ from .room_view import DEFAULT_HEAT_DEMAND_VALID_S
 _LOGGER = logging.getLogger(__name__)
 
 
-
 @dataclass
 class CoordinatorConfig:
     mqtt_host: str = "localhost"

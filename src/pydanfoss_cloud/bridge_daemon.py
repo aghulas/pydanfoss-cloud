@@ -195,8 +195,6 @@ def ensure_device_id(state_dir: Path) -> str:
     return generated
 
 
-
-
 class StandaloneDanfoss2MqttDaemon:
     """Pure-Python ``danfoss2mqtt`` bridge daemon with no Home Assistant dependency."""
 
