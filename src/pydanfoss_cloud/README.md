@@ -62,6 +62,14 @@ pip install -e '.[local,mqtt]'         # development install from the repository
 
 ## Changes
 
+- **0.26.1** — `mqtt_transport`, `room_coordinator_cli` (new modules): code moved, no change in what is read or
+  written. The MQTT connection leaves `bridge_daemon`, the command line of the coordinator leaves
+  `room_coordinator`; the names of the public API are still importable from their former modules.
+  - Logs: the messages of the broker connection now come from `pydanfoss_cloud.mqtt_transport`, those of the
+    coordinator's start from `pydanfoss_cloud.room_coordinator_cli`. Same texts, same levels: only a filter on
+    the logger name needs a change.
+  - Tests that patch `run_coordinator`, `load_coordinator_config` or `RoomStore` on `room_coordinator` to act on
+    its start must now patch `room_coordinator_cli`.
 - **0.26.0** — `bridge_daemon`, `bridge_health`, `client`, `z2m_contract`, `rooms`, `install_material` (new):
   preheating shown, calmer outages, no more keys to type.
   - Preheating: `danfoss2mqtt` publishes `preheat_status` on a head (DP 123, only when known) and
