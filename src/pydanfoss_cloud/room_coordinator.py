@@ -1,4 +1,7 @@
-"""Standalone room coordinator daemon (``docs/z2m-cloud-parity.md`` §5–§7).
+"""Standalone room coordinator daemon (``docs/z2m-parity.md``).
+
+Section numbers (§) in this module: the design, ``docs/z2m-cloud-parity.md`` of ``ha-danfoss-ally``
+at the 2027.1.2 tag.
 
 A sibling of ``danfoss2mqtt`` for heads paired to a **Zigbee2MQTT** coordinator with no Danfoss
 gateway and no cloud. It subscribes to the Zigbee2MQTT prefix (read only unless explicitly armed),
@@ -1260,7 +1263,7 @@ class RoomCoordinator:
         self._tx.publish(f"{self._base}/bridge/state", AVAIL_ONLINE, retain=True)
         if self._z2m_relays is not None:
             # Messages may have been lost meanwhile: inputs are unknown until reported again, and
-            # an armed relay gets its commanded state again (design §5.3).
+            # an armed relay gets its commanded state again (relay design §5.3).
             self._z2m_relays.invalidate_inputs(before=self._last_tick_mono)
             for driver in self._drivers.values():
                 driver.request_resend()

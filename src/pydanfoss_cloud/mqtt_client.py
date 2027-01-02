@@ -1,7 +1,7 @@
 """Async Tuya-cloud MQTT link for isolated-head DP publish (EXPERIMENTAL, gated OFF by default).
 
 Builds on :mod:`mqtt_publish` (frame codec + credential derivation, reverse-engineered and validated
-on real frames — see docs/cloud-mqtt-publish.md). This module adds the live layer: credentials for a
+on real frames — see docs/cloud-mqtt-channel.md). This module adds the live layer: credentials for a
 **dedicated R&D deviceId** (so it never shares the Tuya session with the Danfoss app, the iPhone app
 or the MCP connector), one connection per config entry, a per-gateway ``SeqOrigin`` kept for the
 whole session, subscription to ``smart/mb/in/<gw>`` and inbound-frame decoding, and a gated publish.
@@ -123,8 +123,8 @@ def build_credentials(
 ) -> MqttCredentials:
     """Derive the broker credentials. ``device_id`` is the account's captured id; we connect under a
     DEDICATED derived id (``RD_DEVICE_ID_MARKER``) so the clientId cannot collide with the app
-    or the integration's own session. Username/password derivations are byte-exact vs the app
-    (docs §6 step 3): username uses ``app_id``/``ch_key`` (not the deviceId), so this id
+    or the integration's own session. Username/password derivations are byte-exact vs the app:
+    username uses ``app_id``/``ch_key`` (not the deviceId), so this id
     is safe here.
     """
     rd_device_id = derive_distinct_device_id(device_id, RD_DEVICE_ID_MARKER)

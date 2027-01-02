@@ -911,7 +911,8 @@ class StandaloneDanfoss2MqttDaemon:
 
 
 # Zigbee2MQTT ``/set`` fields the standalone cloud bridge has NO proven path 1a for from the
-# CloudClient alone (``docs/interface-contract.md``, real-hardware W-3 2026-11-19):
+# CloudClient alone (``ha-danfoss-ally`` ``docs/archive/interface-contract.md``, real-hardware W-3
+# 2026-11-19):
 #   - child lock (DP 30) applies only over Tuya cloud MQTT, not HTTP ``settings.change``;
 #   - window detection (DP 116) is a local-tunnel-only write;
 #   - preheat / programming mode (Zigbee attr 0x0025), external room sensor, load balancing and the

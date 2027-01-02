@@ -1,6 +1,6 @@
 """Message center of the Danfoss Ally app (the Tuya message center), read only.
 
-Route and format: docs/message-center.md. ``smartlife.m.msg.list`` v2.0 returns every message of
+Route and format: docs/cloud-protocol.md §3. ``smartlife.m.msg.list`` v2.0 returns every message of
 the account, newest first, and ignores any filter/paging parameter; this module turns its raw
 elements into ``DanfossMessage`` values and decides what counts as a device alert.
 
@@ -26,7 +26,7 @@ CATEGORY_SYSTEM = "system"
 CATEGORY_OTHER = "other"
 CATEGORIES = (CATEGORY_ALERT, CATEGORY_HOME, CATEGORY_SYSTEM, CATEGORY_OTHER)
 
-# msgType values seen on the real account (docs/message-center.md): 4 = low battery (an alarm),
+# msgType values seen on the real account (docs/cloud-protocol.md §3): 4 = low battery (an alarm),
 # -1 = home message (device added/removed, firmware update), 0 = system (new login).
 _MSG_TYPE_HOME = -1
 _MSG_TYPE_SYSTEM = 0

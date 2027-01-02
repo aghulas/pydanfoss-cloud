@@ -219,14 +219,14 @@ isolated heads; 3, 4 and 5 are still open.
 
 ### Docs to change with the guards
 
-- `docs/interface-contract.md`: §4.1 ("confirmed on real hardware" holds for a head following its
+- `ha-danfoss-ally/docs/archive/interface-contract.md`: §4.1 ("confirmed on real hardware" holds for a head following its
   schedule only; add the 2026-11-19 result), R4 (the return to schedule is a rule for rooms), R6
   (manual clears the preheat bit with the schedule bit), §3.5 (what the job verifies today), §5.2
   and §5.4 (effects and the new codes).
-- `docs/architecture.md`: write table, row "Weekly schedule", isolated head: "cloud HTTP, only for a
+- `ha-danfoss-ally/docs/architecture/overview.md`: write table, row "Weekly schedule", isolated head: "cloud HTTP, only for a
   head following its schedule"; the open question on the return to schedule, with the journal's
   timeline.
-- `docs/first-write-procedure.md`: the warning on preparing a trial with a schedule write names the
+- `ha-danfoss-ally/docs/guides/first-write.md`: the warning on preparing a trial with a schedule write names the
   three calls and their times.
 - `services.yaml` and translations: say that an isolated head must follow a schedule.
 

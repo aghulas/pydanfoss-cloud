@@ -1,4 +1,7 @@
-"""Control loops for the standalone room coordinator (``docs/z2m-cloud-parity.md`` §5.5–§5.8).
+"""Control loops for the standalone room coordinator (``docs/z2m-parity.md``).
+
+Section numbers (§) in this module: the design, ``docs/z2m-cloud-parity.md`` of ``ha-danfoss-ally``
+at the 2027.1.2 tag.
 
 Pure state trackers with injectable timestamps (no MQTT, no threads, no network), used by
 :mod:`pydanfoss_cloud.room_coordinator`:

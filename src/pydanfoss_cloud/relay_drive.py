@@ -1,6 +1,6 @@
 """Boiler relay **drive** stage (stage C/E of the relay design): the decision to command a relay.
 
-``ha-danfoss-ally`` ``docs/relay-zigbee.md`` §4.4, §5.2–§5.4, §7. **Closed by default**: the
+``ha-danfoss-ally`` ``docs/archive/relay-zigbee.md`` §4.4, §5.2–§5.4, §7. **Closed by default**: the
 coordinator builds a :class:`RelayDriver` for every relay read on Zigbee2MQTT, but a driver is
 *armed* only when the global ``relay_drive`` switch is on **and** the relay's own ``drive`` flag
 is set. An unarmed driver computes what it would command (``would_command``) and never returns a

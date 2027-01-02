@@ -516,7 +516,7 @@ def test_stage6_load_balancing_coalesces_with_sensor_and_clears_on_stop() -> Non
         "load_room_mean": 300,
     }
 
-    # Clean stop writes load_room_mean = -8000 (§5.6)
+    # Clean stop writes load_room_mean = -8000
     tx.published.clear()
     coord.stop()
     assert sorted(tx.sets(), key=lambda x: x[0]) == [

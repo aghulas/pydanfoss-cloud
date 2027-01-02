@@ -2,7 +2,7 @@
 
 DP 199 (``gw_from_device``) is the upstream half of the gateway's Zigbee tunnel: the head's raw ZCL
 frame. The local LAN tunnel reads exactly these bytes (``local/tunnel.py``), and the cloud receives
-them too — ~63 % of the cloud-MQTT traffic is DP 199 (``docs/cloud-mqtt-interface.md`` §7). Decoding
+them too — ~63 % of the cloud-MQTT traffic is DP 199 (measured in Nov. 2026). Decoding
 it lets tunnel-grade reads (programming mode ``0x0025``, setpoint source, adaptation, the ``0x40xx``
 manufacturer attributes, window state) come from the cloud push, without the LAN tunnel.
 
@@ -13,7 +13,7 @@ cloud-side glue: pick the naming table by ``(cluster, manufacturer)``, scale the
 attributes the tunnel survey never reads (local temperature, battery, software error), and project
 the decoded attributes onto a :class:`~pydanfoss_cloud.decode.DanfossDevice` read state.
 
-Honesty rules (``docs/mqtt-routing-target.md`` §4):
+Honesty rules:
 
 - A decoded attribute is surfaced only where its meaning/scale is established. An attribute with no
   known name is kept raw under ``raw`` (hex-keyed), exactly as the tunnel survey leaves unknowns.
@@ -40,7 +40,7 @@ from .const import SETPOINT_MAX, SETPOINT_MIN
 from .decode import _MODE_ACTIVE_KEY, DanfossDevice, decode_fault, external_temperature_fed
 from .local import tunnel
 
-# ZCL clusters seen in DP 199 (docs/cloud-mqtt-interface.md §7).
+# ZCL clusters seen in DP 199.
 CLUSTER_THERMOSTAT = tunnel.CLUSTER_THERMOSTAT  # 0x0201
 CLUSTER_POWER = 0x0001
 CLUSTER_DIAGNOSTICS = 0x0B05
@@ -143,7 +143,7 @@ def decode_dp199(raw: bytes | bytearray | str) -> Dp199Decode | None:
         if isinstance(named.get(key), (int, float)):
             named[key] = named[key] / 100
     if isinstance(named.get("battery"), (int, float)):
-        named["battery"] = named["battery"] / 2  # raw half-percent (§7: 126 -> 63)
+        named["battery"] = named["battery"] / 2  # raw half-percent (126 -> 63)
     faults: list[dict[str, Any]] = []
     if "sw_error_code" in named:
         faults = decode_fault(named.pop("sw_error_code"))

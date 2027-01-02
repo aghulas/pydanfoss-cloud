@@ -1,7 +1,7 @@
 # Boiler relay shadow mode (`bridge/relay_shadow`)
 
-Stage B of the boiler relay design (`ha-danfoss-ally`, `docs/relay-zigbee.md` §4.2–§4.4, §6.2,
-§7; `docs/roadmap.md` §2.3). The room coordinator computes, for each boiler relay that
+Stage B of the boiler relay design (`ha-danfoss-ally/docs/archive/relay-zigbee.md` §4.2–§4.4, §6.2,
+§7; `ha-danfoss-ally/docs/roadmap.md` §2.3). The room coordinator computes, for each boiler relay that
 `danfoss2mqtt` publishes, the ON/OFF decision it **would** take from the heat demand of the
 relay's linked rooms, compares it with the relay state the cloud reports, and measures what a
 different rule would have saved. **It writes nothing**: no relay command, no `/set`, no request

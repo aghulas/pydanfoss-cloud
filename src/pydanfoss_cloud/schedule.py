@@ -74,8 +74,8 @@ def first_comfort_day(data: list[dict[str, Any]] | None) -> dict[str, Any] | Non
 
 
 # ================================================================================================
-# "Contract" layer (docs/interface-contract.md §3.2): English days mon..sun, {start, end} slots
-# as "HH:MM", R1 validation and the Schedule model. Built on the helpers above.
+# "Contract" layer (ha-danfoss-ally docs/archive/interface-contract.md §3.2): English days mon..sun,
+# {start, end} slots as "HH:MM", R1 validation and the Schedule model. Built on the helpers above.
 # ================================================================================================
 
 DAYS: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")

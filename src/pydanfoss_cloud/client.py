@@ -112,11 +112,11 @@ def derive_distinct_device_id(device_id: str, marker: str = DISTINCT_DEVICE_ID_M
     nor the chKey (proven on real hardware 2026-11-18): two clients sharing one ``deviceId`` share a
     SINGLE session and log each other out. Giving the integration its OWN stable ``deviceId`` — same
     ``sign_key`` and ``chKey`` — lets it coexist with the Danfoss app and the MCP connector (see
-    docs/architecture.md). The server accepts any well-formed value distinct from the others (the
-    signature is recomputed with the unchanged ``sign_key``); we derive it deterministically from
-    the captured id so it stays STABLE across restarts (never randomise per request) and unique per
-    installation. Only the trailing characters are rewritten, so the result still reads as a sibling
-    device id.
+    ha-danfoss-ally docs/architecture/overview.md). The server accepts any well-formed value
+    distinct from the others (the signature is recomputed with the unchanged ``sign_key``); we
+    derive it deterministically from the captured id so it stays STABLE across restarts (never
+    randomise per request) and unique per installation. Only the trailing characters are rewritten,
+    so the result still reads as a sibling device id.
     """
     if not device_id:
         return device_id
@@ -156,10 +156,11 @@ class CloudClient:
         self._password = password
         self._country_code = country_code
         self._sign_key = sign_key
-        # Coexistence (contract §4 / docs/architecture.md): when ``distinct_device_id`` is set, the
-        # client uses a stable deviceId derived from the captured one (same sign_key/chKey) so its
-        # Tuya session no longer collides with the app's or the MCP connector's. Off = the captured
-        # id verbatim (legacy behaviour, kept for debugging/rollback).
+        # Coexistence (contract §4 / ha-danfoss-ally docs/architecture/overview.md): when
+        # ``distinct_device_id`` is set, the client uses a stable deviceId derived from the captured
+        # one (same sign_key/chKey) so its Tuya session no longer collides with the app's or the MCP
+        # connector's. Off = the captured id verbatim (legacy behaviour, kept for
+        # debugging/rollback).
         self._device_id = derive_distinct_device_id(device_id) if distinct_device_id else device_id
         self._ch_key = ch_key
         self._endpoint = ENDPOINTS.get(region.lower(), ENDPOINTS["eu"])
@@ -215,7 +216,7 @@ class CloudClient:
     @property
     def mqtt_identity(self) -> dict[str, str | None]:
         """uid + partnerIdentity from the last login, for the Tuya cloud MQTT username/user-topic
-        (docs/cloud-mqtt-publish.md §5). Populated by ``async_login``; None before first login."""
+        (docs/cloud-mqtt-channel.md §1). Populated by ``async_login``; None before first login."""
         return {"uid": self._uid, "partner_identity": self._partner_identity}
 
     def _build_client(self) -> TuyaHttpClient:
@@ -342,7 +343,7 @@ class CloudClient:
     async def async_list_messages(self) -> list[DanfossMessage]:
         """Messages of the app's message center, newest first (read only).
 
-        ``smartlife.m.msg.list`` v2.0 (docs/message-center.md): the whole list, no body (the
+        ``smartlife.m.msg.list`` v2.0 (docs/cloud-protocol.md §3): the whole list, no body (the
         version ignores msgType/offset/limit). Never marks a message read, never deletes one.
         Session errors re-login and replay like every other ``m.*`` read.
         """
@@ -966,8 +967,9 @@ class CloudClient:
 
         Read-only. Combines ``async_list_groups`` (name, pid) and ``async_group_members`` (member
         devIds) home by home into ``Room`` objects, the source for the ``danfoss2mqtt/bridge/rooms``
-        contract (``docs/companion-contract.md`` §3). A head is driven through its GROUP (shared
-        schedule and setpoints), so the room is the unit the Companion operates on.
+        contract (``ha-danfoss-ally`` ``docs/architecture/companion-contract.md`` §3). A head is
+        driven through its GROUP (shared schedule and setpoints), so the room is the unit the
+        Companion operates on.
         """
         out: list[Room] = []
         for home in await self.async_get_homes():

@@ -1,7 +1,7 @@
 """The app-wide keys of the Danfoss Ally app, derived instead of typed by hand.
 
-Same values and functions as ``install_material.py`` of ``ha-danfoss-ally``, whose
-``docs/install-material.md`` explains where they come from:
+Same values and functions as ``install_material.py`` of ``ha-danfoss-ally``
+(``docs/cloud-protocol.md`` §4):
 
 - ``ch_key`` is computed from public constants of the app;
 - ``sign_key`` is the same string for every install of a given app build. Its two secret parts are

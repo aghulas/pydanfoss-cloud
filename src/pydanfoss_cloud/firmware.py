@@ -1,6 +1,6 @@
 """Firmware tracking for the ``danfoss2mqtt`` bridge, read only.
 
-Plan: ``docs/firmware-tracking.md`` §3.3 (B1-B6) in ``ha-danfoss-ally``. The gateways went from
+Routes: ``docs/cloud-protocol.md`` §3. The gateways went from
 Main Module 5.28.7 to 5.28.10 on 16-17/12/2026 and nothing saw it: nothing read the versions on a
 schedule, nothing kept the last one seen, and the one source that logged the wave (the app's
 message center) was filtered out. This module closes those three gaps:
@@ -18,7 +18,7 @@ message center) was filtered out. This module closes those three gaps:
   ``messages.MessageMark``. A new one wakes the poll of its gateway at once, and its ``time``
   dates the change (``at``) instead of the poll time. ``read.*`` and ``remove`` are never called.
 
-Read only (plan §3.5): no request here can start an update, change an update policy, or mark a
+Read only: no request here can start an update, change an update policy, or mark a
 message read. The RSSI route (``tuya.m.device.upgrade.rssi.info.query``) is not called at all: its
 value is a placeholder (-75 with ``supported: false``) on every device of the site.
 """
@@ -65,7 +65,7 @@ EVENT_FIRMWARE_CHANGED = "firmware_changed"
 SOURCE_MESSAGE_CENTER = "message_center"
 SOURCE_POLL = "poll"
 
-# Home messages (msgType -1) whose code says a module update completed (docs/message-center.md).
+# Home messages (msgType -1) whose code says a module update completed (docs/cloud-protocol.md §3).
 UPGRADE_CODE_PREFIX = "MSG_CENTER_UPGRADE_INFO_"
 _MSG_TYPE_HOME = -1
 
@@ -117,7 +117,7 @@ def parse_modules(raw: Any) -> tuple[dict[str, str], bool | None]:
     """``upgrade.info.get`` answer -> ({module: current version}, pending).
 
     ``pending`` is True when any module's ``upgradeStatus`` is present and not 0 (an unknown value
-    counts as pending: only 0 has been seen, plan §5), False when every status is 0, None when no
+    counts as pending: only 0 has been seen), False when every status is 0, None when no
     entry carries a status.
     """
     versions: dict[str, str] = {}
