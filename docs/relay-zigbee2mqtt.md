@@ -1,7 +1,7 @@
 # Boiler relay on Zigbee2MQTT: shadow source and drive stage (`bridge/relays`)
 
 Stages B (shadow, on the Zigbee2MQTT source) and C/E (drive) of the boiler relay design
-(`ha-danfoss-ally`, `docs/relay-zigbee.md`, cited below as "design §n"). Written for the boiler relay
+(`ha-danfoss-ally/docs/archive/relay-zigbee.md`, cited below as "design §n"). Written for the boiler relay
 **Hc3** (Danfoss `014G2479`, building A circuit), which leaves its Danfoss gateway for Zigbee2MQTT
 around 23/12/2026. Code: `src/pydanfoss_cloud/relay_z2m.py` (read side, no write path),
 `src/pydanfoss_cloud/relay_drive.py` (drive decision, no transport), wired in `room_coordinator.py`
@@ -286,7 +286,7 @@ unexplained relay change or unavailability, and the drive transitions judged pla
 
 ### 5. First supervised command (boiler room powered, Rémi present)
 
-Follows `ha-danfoss-ally` `docs/first-write-procedure.md` (generic procedure): one device, one driver
+Follows `ha-danfoss-ally/docs/guides/first-write.md` (generic procedure): one device, one driver
 of the live install, a baseline, an independent read-back, a way back, a record.
 
 Preconditions: **relay entities in the `ha-danfoss-ally` Companion** that read

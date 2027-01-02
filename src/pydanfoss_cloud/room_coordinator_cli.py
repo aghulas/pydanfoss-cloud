@@ -59,7 +59,7 @@ class CoordinatorConfig:
     base_topic: str = DEFAULT_BASE_TOPIC
     store_path: str = "rooms.json"
     heat_demand_valid_s: int = DEFAULT_HEAT_DEMAND_VALID_S
-    # Master allowlist, CLOSED BY DEFAULT (§7): a room is written only when its id is listed here.
+    # Master allowlist, CLOSED BY DEFAULT: a room is written only when its id is listed here.
     armed_rooms: tuple[str, ...] = field(default_factory=tuple)
     # ``room/arm`` / ``room/disarm`` at run time, CLOSED BY DEFAULT; ``armed_rooms`` stays the
     # initial set and is never disarmed by a request.
@@ -101,7 +101,7 @@ class CoordinatorConfig:
 
 
 def parse_drive_rule(raw: Any) -> RelayRule:
-    """The ``relay_drive_rule`` option (object or JSON text) -> the drive rule; default §4.3."""
+    """The ``relay_drive_rule`` option (object or JSON text) -> the drive rule (default §4.3)."""
     if raw in (None, "", {}):
         return DEFAULT_DRIVE_RULE
     if isinstance(raw, str):

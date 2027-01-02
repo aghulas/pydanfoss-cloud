@@ -1,4 +1,7 @@
-"""Read-only room and heat-demand views for the room coordinator (``docs/z2m-cloud-parity.md`` §5).
+"""Read-only room and heat-demand views for the room coordinator (``docs/z2m-parity.md``).
+
+Section numbers (§) in this module: the design, ``docs/z2m-cloud-parity.md`` of ``ha-danfoss-ally``
+at the 2027.1.2 tag.
 
 Pure functions, no MQTT / Home Assistant / network. Build, from the members' **reported** state and
 the coordinator's store, exactly the objects published on ``<base>/bridge/rooms`` and
@@ -33,7 +36,7 @@ _SIMPLE_DRIFT_ATTRS: dict[str, str] = {
 }
 
 # Heat-demand message validity: a consumer treats an older (or missing) message as "unknown"
-# and applies its own safe default (``docs/z2m-cloud-parity.md`` §5.7).
+# and applies its own safe default (§5.7).
 DEFAULT_HEAT_DEMAND_VALID_S = 900
 
 _DAY_KEYS_MON_FIRST: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -202,7 +205,7 @@ def build_room_view(
 
     Shape matches what ``danfoss2mqtt`` already publishes (``group_id``, ``name``, ``home_id``,
     ``members``, ``temperature``, ``humidity``, ``setpoint``, ``setpoints``, ``mode``, ``heating``,
-    ``schedule``) plus ``home_name``, ``desired`` and ``drift`` (``docs/z2m-cloud-parity.md`` §5.1),
+    ``schedule``) plus ``home_name``, ``desired`` and ``drift`` (§5.1),
     and ``window_blind_heads`` (:func:`window_blind_heads`). ``drift_room``: the
     room to compare the heads with instead of ``room`` (a held room, ``docs/room-hold.md``).
     """
@@ -218,7 +221,7 @@ def build_room_view(
     )
 
     # Room temperature/humidity: the 014G2480 sensor when it is linked and reporting, else the
-    # mean of the heads (companion-contract.md §3 / docs/z2m-cloud-parity.md §5.1).
+    # mean of the heads (ha-danfoss-ally docs/architecture/companion-contract.md §3).
     temperature = agg.temperature
     humidity: float | None = None
     if sensor is not None and sensor.online:

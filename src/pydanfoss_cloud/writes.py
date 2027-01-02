@@ -16,8 +16,9 @@ def write_allowed(dev: DanfossDevice) -> bool:
     return bool(dev.product_id) and dev.product_id in WRITE_VERIFIED_PRODUCTS
 
 
-# Cloud-MQTT isolated-head write path, one DP at a time (docs/architecture.md, "Rules for adding a
-# route"; procedure: docs/first-write-procedure.md).
+# Cloud-MQTT isolated-head write path, one DP at a time (ha-danfoss-ally
+# docs/architecture/overview.md, "Rules for adding a route"; procedure: ha-danfoss-ally
+# docs/guides/first-write.md).
 #
 # - MQTT_WRITE_DPS: PROVEN. A supervised write on real hardware was read back from an independent
 #   source. Open as soon as the cloud-MQTT option is on.
@@ -25,11 +26,11 @@ def write_allowed(dev: DanfossDevice) -> bool:
 #   is explicitly listed for a supervised trial (the ``supervised`` argument below, fed by the
 #   integration's ``cloud_mqtt_supervised_dps`` option). After its supervised write succeeds, a DP
 #   moves from the second set to the first in a change of its own.
-# All validated on real hardware (docs/first-write-procedure.md). On 2026-11-19: 30 child lock;
-# 116 window detection, 18 upper bound and 27 lower bound, each read back through the local
-# tunnel and in the app; 120 pause setpoint (also written with 27, in one frame, when the lower
-# bound rises above it), read back in the app and the cloud only — no tunnel read exists for it.
-# On 2026-11-19/20, on an isolated head following its schedule: 118 comfort setpoint, published
+# All validated on real hardware (ha-danfoss-ally docs/guides/first-write.md). On 2026-11-19: 30
+# child lock; 116 window detection, 18 upper bound and 27 lower bound, each read back through the
+# local tunnel and in the app; 120 pause setpoint (also written with 27, in one frame, when the
+# lower bound rises above it), read back in the app and the cloud only — no tunnel read exists for
+# it. On 2026-11-19/20, on an isolated head following its schedule: 118 comfort setpoint, published
 # with 16 (temp_set) as the app does, and 119 setback setpoint, each read back through the local
 # tunnel (the head rewrites its own schedule transitions, no schedule rewrite needed) and in the
 # app. DP 16 also sets the head's current setpoint at once; the head returns to its schedule's
@@ -37,20 +38,21 @@ def write_allowed(dev: DanfossDevice) -> bool:
 MQTT_WRITE_DPS = frozenset({30, 116, 18, 27, 120, 118, 16, 119})
 # 1 preheat (see below), 101 viewing direction and 133 orientation (mounting vertical /
 # horizontal), the three as the app publishes them for an isolated head (contract §4.2). None of
-# their supervised trials has passed yet (101 and 133: docs/viewing-orientation-trial.md).
+# their supervised trials has passed yet (101 and 133: ha-danfoss-ally docs/guides/first-write.md).
 MQTT_CANDIDATE_DPS = frozenset({1, 101, 133})
 # DPs whose write the gateway's echo and the cloud read CANNOT confirm: both may answer from the
 # gateway's cache while the head has not changed. DP 1 (preheat) is the known case: over HTTP it
 # only ever changed that cache; the head's real preheat is bit 1 of Zigbee attribute 0x0025. A
 # write of such a DP is confirmed only by reading the head through the local tunnel, so a caller
-# without a tunnel read must not send it (docs/cloud-mqtt-preheat-proposal.md). DP 133 is in the
+# without a tunnel read must not send it (docs/preheat.md). DP 133 is in the
 # same case by caution: the head's orientation flag (Danfoss attribute 0x4014) is read through
 # the tunnel, so that read, not the cloud's echo of the label, is what confirms it.
 MQTT_TUNNEL_CONFIRMED_DPS = frozenset({1, 133})
 # DPs whose write the gateway's ECHO cannot confirm, and that have no tunnel read: confirmed only
 # by the per-device cloud route, read until it shows the value. DP 101 (viewing direction) lives
 # in the user-interface cluster, which the tunnel does not read. The cloud's value is still the
-# gateway's view: the trial's proof is the head's display (docs/viewing-orientation-trial.md).
+# gateway's view: the trial's proof is the head's display (ha-danfoss-ally
+# docs/guides/first-write.md).
 MQTT_CLOUD_CONFIRMED_DPS = frozenset({101})
 # Exact string values of the enum DPs of this path (the app's frame, product schema 03wvrwpv).
 MQTT_ENUM_VALUES: dict[int, tuple[str, ...]] = {133: ORIENTATION_VALUES}

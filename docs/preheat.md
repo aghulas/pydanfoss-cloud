@@ -1,10 +1,10 @@
 # Preheat — field findings and the closed cloud-MQTT candidate
 
 What is established on real hardware about preheat, what is not, and what is left to do. Trial
-records: `docs/validation/2026-11-preheat-curves.md` (morning curves, P-1 to P-3),
-`docs/validation/2026-11-real-hardware-validation.md` (switch writes and the night read-out) and
-`docs/validation/2026-11-preheat-dp1-pair.md` (publish + settings block). Trial sheet for DP 1:
-`docs/first-write-procedure.md`, "DP 1 — preheat".
+records: `ha-danfoss-ally/docs/archive/validation/2026-11-preheat-curves.md` (morning curves, P-1 to P-3),
+`ha-danfoss-ally/docs/archive/validation/2026-11-real-hardware-validation.md` (switch writes and the night read-out) and
+`ha-danfoss-ally/docs/archive/validation/2026-11-preheat-dp1-pair.md` (publish + settings block). Trial sheet for DP 1:
+`ha-danfoss-ally/docs/guides/first-write.md`, "DP 1 — preheat".
 
 ## Summary
 
@@ -117,7 +117,7 @@ Heads whose `0x0025` bit 1 differed from the cloud's DP 1 on the evening of 2026
 ## To prove on real hardware first
 
 - **A1 — the pair holds overnight.** Concluded on real hardware (2026-11-24/25, record:
-  [`docs/validation/2026-11-preheat-trial-a1.md`](https://github.com/aghulas/ha-danfoss-ally/blob/main/docs/archive/validation/2026-11-preheat-trial-a1.md)). Both the
+  [`ha-danfoss-ally/docs/archive/validation/2026-11-preheat-trial-a1.md`](https://github.com/aghulas/ha-danfoss-ally/blob/main/docs/archive/validation/2026-11-preheat-trial-a1.md)). Both the
   control head (`Head A`) and the aligned head (`Head B`) held
   `pre_chauffage: false` (attribute `0x0025` bit 1 = 0) through the 03:53 nocturnal sync window.
   Major discovery: writing the tunnel causes the gateway to autonomously push an upstream Tuya
@@ -158,9 +158,9 @@ behind it, no preheat switch is offered. The absence is made **explicit** (not s
 `preheat` block of the config-entry diagnostics (`companion_mode`, `switch_exposed`, `reason`).
 
 Preheat on a companion head, where a lever exists at all, is the bridge's business: the
-`programming_operation_mode` command of the per-device contract (`companion-contract.md` §2.3),
+`programming_operation_mode` command of the per-device contract (`ha-danfoss-ally/docs/architecture/companion-contract.md` §2.3),
 honoured by the bridge that owns the head. The autonomous `danfoss2mqtt` cloud bridge declines it
-for an isolated head today (see `docs/z2m-cloud-parity.md`).
+for an isolated head today (see `docs/z2m-parity.md`).
 
 ## Assessment of the cloud-MQTT route
 

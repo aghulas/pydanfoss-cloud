@@ -3,7 +3,7 @@ bridge regulates, reads and writes, built from the fleet it already polls.
 
 Published retained on ``<base_topic>/bridge/descriptor`` (``bridge_daemon`` does the publish and the
 republish-on-structure-change). The format is the one of ``weishaupt2mqtt``
-(``docs/regulation-descriptor.md`` / ``regulation-descriptor.schema.json`` at commit ``84c8fcb``,
+(its ``docs/regulation-descriptor.md`` / ``regulation-descriptor.schema.json`` at ``84c8fcb``,
 fourth round of decisions); a frozen copy of the schema lives in ``tests/fixtures`` and the test
 suite validates the output against it. This module is **pure**: no cloud call, no MQTT, no write to
 a head. It only turns the already-decoded ``DanfossDevice`` fleet and its rooms into the descriptor
@@ -16,7 +16,7 @@ schema). A head's parameters are single-field, so its loop/watch points stay pla
 
 Scope — **steps 1 to 3 of the roll-out, conformance level 1**. The document describes the structure
 and the read/write bindings the running bridge has *today*; it never announces what the bridge does
-not yet do (``docs/descripteur-danfoss-etat-des-lieux.md`` §7). So it carries, on purpose, **no**:
+not yet do (état des lieux, a private design note, §7). So it carries, on purpose, **no**:
 
 - ``bridge.write_limit`` — the bridge has no write limit yet (step 4);
 - ``write.linked_bounds`` — the bridge does not hold the setpoint to a head's bounds yet (step 4);

@@ -1,4 +1,5 @@
-"""Shared v2.x Zigbee2MQTT <-> DanfossDevice contract codec (``docs/companion-contract.md``).
+"""Shared v2.x Zigbee2MQTT <-> DanfossDevice contract codec (``ha-danfoss-ally``
+``docs/architecture/companion-contract.md``).
 
 Used on both sides of the Mosquitto broker:
 
@@ -641,9 +642,10 @@ def encode_z2m_set_command(
     """Build a ``<prefix>/<friendly_name>/set`` JSON command payload understood by both
     ``zigbee2mqtt`` and ``danfoss2mqtt``.
 
-    ``setpoint_scheduled`` picks the property carrying the setpoint (``docs/z2m-cloud-parity.md``
-    §3): ``occupied_heating_setpoint`` for a user change (aggressive valve response), or
-    ``occupied_heating_setpoint_scheduled`` for a change the coordinator makes on its own.
+    ``setpoint_scheduled`` picks the property carrying the setpoint
+    (``docs/z2m-parity.md`` §1): ``occupied_heating_setpoint`` for a user change (aggressive valve
+    response), or ``occupied_heating_setpoint_scheduled`` for a change the coordinator makes on its
+    own.
 
     ``exercise_day`` / ``exercise_time`` (weekly valve exercise) are for ``zigbee2mqtt`` only. The
     time must be ``"HH:MM"`` text: Zigbee2MQTT turns a number into "undefined", which silently

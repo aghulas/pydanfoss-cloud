@@ -1,4 +1,7 @@
-"""Room setpoint fan-out write job (``docs/z2m-cloud-parity.md`` §3, §5.2 — Stage 2).
+"""Room setpoint fan-out write job (``docs/z2m-parity.md``, Stage 2).
+
+Section numbers (§) in this module: the design, ``docs/z2m-cloud-parity.md`` of ``ha-danfoss-ally``
+at the 2027.1.2 tag.
 
 A Zigbee2MQTT room has **no group write** (§3): a broadcast is not buffered for the sleeping TRVs,
 and the thermostat cluster is not bindable. A room setpoint change is therefore a **fan-out of

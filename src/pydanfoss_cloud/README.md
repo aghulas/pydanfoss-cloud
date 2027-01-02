@@ -28,16 +28,15 @@ It provides:
   one per head), the last versions kept in the state directory, and the message center's firmware
   messages to date a change. Published as `bridge/gateways`, `software_build_id` in
   `bridge/devices` and a `firmware_changed` `bridge/event` (option `firmware_interval`, 12 h,
-  0 = off). Contract: `docs/companion-contract.md` §3 in `ha-danfoss-ally`.
+  0 = off). Contract: `docs/architecture/companion-contract.md` §3 in `ha-danfoss-ally`.
 - `room_store` / `room_view` / `room_coordinator` — **read-only room coordinator** (CLI
   `danfoss-room-coordinator`), a sibling of `danfoss2mqtt` for heads on a Zigbee2MQTT coordinator
   with no gateway/cloud. It keeps its own room store, aggregates what the heads **report** into
   `<base>/bridge/rooms` and `<base>/bridge/heat_demand` under its own prefix, and answers
   `bridge/request/room/*` (store only). Stage 1 writes **nothing** to a head; setpoint fan-out,
-  sensor feed and schedule are later, trial-gated stages (`docs/z2m-cloud-parity.md` in
-  `ha-danfoss-ally`).
+  sensor feed and schedule are later, trial-gated stages (`docs/z2m-parity.md`).
 
-Wire format and derivations: `docs/cloud-mqtt-publish.md` in the repository.
+Wire format and derivations: `docs/cloud-mqtt-channel.md` in the repository.
 
 ## Packaging
 
@@ -371,7 +370,7 @@ pip install -e '.[local,mqtt]'         # development install from the repository
   `CloudClient.async_set_room_setpoint` path (guarded by `WRITE_VERIFIED_PRODUCTS`), explicitly
   log unsupported non-cloud `/set` fields instead of silently dropping them, keep strong task
   references for in-flight writes, and re-poll only after an actual write.
-- **0.4.0** — v2.x Bridge + Companion foundation (`docs/companion-contract.md`):
+- **0.4.0** — v2.x Bridge + Companion foundation (`docs/architecture/companion-contract.md` in `ha-danfoss-ally`):
   `z2m_contract` (bidirectional Zigbee2MQTT dialect encoder/decoder for Danfoss Ally heads,
   `014G2480` room sensors, and boiler relays) and `bridge_daemon` (`StandaloneDanfoss2MqttDaemon`,
   `PahoMqttTransport`, `BridgeConfig`, `async_run_bridge`, and the `danfoss2mqtt` CLI console

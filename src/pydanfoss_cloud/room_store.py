@@ -1,7 +1,10 @@
-"""Room store of the standalone room coordinator (``docs/z2m-cloud-parity.md`` §5.1, §6).
+"""Room store of the standalone room coordinator (``docs/z2m-parity.md``).
+
+Section numbers (§) in this module: the design, ``docs/z2m-cloud-parity.md`` of ``ha-danfoss-ally``
+at the 2027.1.2 tag.
 
 The coordinator owns heads that live on a Zigbee2MQTT coordinator with **no Danfoss gateway and no
-cloud** (``docs/z2m-cloud-parity.md`` §6). A Zigbee2MQTT room has no server-side existence, so the
+cloud** (§6). A Zigbee2MQTT room has no server-side existence, so the
 coordinator keeps its own definition of rooms here: one JSON file in the add-on's data folder.
 
 Pure data layer — no MQTT, no Home Assistant, no network. The coordinator daemon
@@ -12,7 +15,7 @@ Stage 1 (read-only coordinator) scope: the store is the only thing a ``room/*`` 
 a **room definition**, never a head. No ``/set`` is ever published from a request. The
 ``desired`` and ``schedule`` fields exist in the model (they are what later write stages fan out),
 but nothing in Stage 1 drives a head from them; they only feed the read-only ``desired`` / ``drift``
-view (``docs/z2m-cloud-parity.md`` §5, "publishes what the heads report, never what it asked").
+view (§5, "publishes what the heads report, never what it asked").
 
 Invariant (§5.1 "Single owner per head"): a head belongs to **at most one** room. The mutators
 refuse a member already owned by another room.
@@ -132,7 +135,7 @@ def _new_holiday_id() -> str:
 
 @dataclass(frozen=True)
 class CoordinatorHoliday:
-    """One coordinator-managed holiday entry (``docs/z2m-cloud-parity.md`` §5.4, Stage 7).
+    """One coordinator-managed holiday entry (§5.4, Stage 7).
 
     - ``start`` and ``end`` are ISO-8601 datetime strings.
     - ``temperature`` is the held away setpoint (°C).

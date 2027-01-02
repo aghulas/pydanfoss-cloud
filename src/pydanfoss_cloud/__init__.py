@@ -6,7 +6,7 @@ by relative import (`from .api import …`) to stay self-contained for HACS; the
 depend on it via PyPI once published, then the integration will switch to manifest.json ->
 requirements.
 
-Reuse (see docs/reuse.md):
+Reuse:
   - client and app signature     : ~/dev/danfoss-ally-signing-re
   - key fetching, DPs            : ~/dev/danfoss-ally-mcp (tuya/pilote_tuya.py)
   - Zigbee tunnel DP 198/199     : ~/dev/danfoss-ally-mcp (local.py)

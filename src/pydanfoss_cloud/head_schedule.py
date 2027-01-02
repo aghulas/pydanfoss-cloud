@@ -10,7 +10,7 @@ Two halves, both free of Home Assistant:
   tunnel (standard attributes + the seven days: eight frames, nothing written) and, in the same
   step, the cloud schedule of the same target (its room for a grouped head, the head itself for an
   isolated one). It returns one entry for the retained ``bridge/head_schedules`` topic
-  (``docs/companion-contract.md`` §3).
+  (``ha-danfoss-ally`` ``docs/architecture/companion-contract.md`` §3).
 - **Companion side**: ``compare_entry`` turns one entry into a verdict (match, differs, holiday
   applied or not, skipped, unknown) that the integration turns into a Repairs issue.
 

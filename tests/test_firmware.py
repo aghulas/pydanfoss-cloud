@@ -1,4 +1,4 @@
-"""Firmware tracking (B1-B6 of docs/firmware-tracking.md in ha-danfoss-ally), synthetic payloads.
+"""Firmware tracking (``docs/cloud-protocol.md`` §3), synthetic payloads.
 
 Every id and name here is synthetic. The shapes are those read on real hardware on 2026-12-21
 (gateway modules, sub.list ``verSw``, the heads' "Product Version" entry, the -75 RSSI placeholder,
@@ -132,7 +132,7 @@ def test_parse_modules_versions_and_pending() -> None:
     versions, pending = parse_modules(MODULES_OLD)
     assert versions == {"main": "5.28.7", "zigbee": "1.0.9"}
     assert pending is False
-    # Only 0 has been seen: any other status counts as pending (plan §5).
+    # Only 0 has been seen: any other status counts as pending.
     _, pending = parse_modules([{**MODULES_OLD[0], "upgradeStatus": 2}])
     assert pending is True
     # No status at all: unknown, never a claim.

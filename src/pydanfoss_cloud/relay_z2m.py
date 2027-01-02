@@ -2,8 +2,8 @@
 
 Once a boiler relay (Danfoss ``014G2479``) leaves its Danfoss gateway for Zigbee2MQTT, nothing
 publishes ``bridge/relays`` or ``danfoss.room_id`` for it any more, and Zigbee2MQTT has **no
-definition** for it (relay design, ``ha-danfoss-ally`` ``docs/relay-zigbee.md`` §2.2). This module
-reads such a relay all the same, **read only**:
+definition** for it (relay design, ``ha-danfoss-ally`` ``docs/archive/relay-zigbee.md`` §2.2). This
+module reads such a relay all the same, **read only**:
 
 - the relay is identified by **configuration** (its Zigbee2MQTT friendly name or IEEE address),
   never by classification: whatever definition Zigbee2MQTT generates for it (vendor, model) is
