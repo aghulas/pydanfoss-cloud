@@ -2,7 +2,7 @@
 
 Reference for the Tuya mobile app HTTP API (path 1a) and local Zigbee tunnel behaviour, distilled
 from real-hardware trials (Nov–Dec 2026). Full historical traces are archived in
-[`ha-danfoss-ally/docs/archive/interface-contract.md`](https://github.com/aghulas/ha-danfoss-ally/blob/main/docs/archive/archive/interface-contract.md).
+[`ha-danfoss-ally/docs/archive/interface-contract.md`](https://github.com/aghulas/ha-danfoss-ally/blob/main/docs/archive/interface-contract.md).
 
 ## 1. Identifiers
 
@@ -24,7 +24,9 @@ from real-hardware trials (Nov–Dec 2026). Full historical traces are archived 
 - **R3 — Schedules carry their own setpoints**: after changing a room's comfort or setback
   setpoint, the room schedule must be rewritten (1 day suffices, R2) or heads revert at the next
   transition. *(Exception: isolated heads written via Cloud MQTT DP 118+16 / 119 update their own
-  schedule transitions automatically.)*
+  schedule transitions automatically.)* Room DPs: comfort `118`, setback `109` + `119` (sent
+  together). Publishing the setback applies it **at once** as the heads' current setpoint, even in a
+  comfort slot; the schedule rewrite restores the slot's setpoint 1 to 3 min later, so never skip it.
 - **R4 — Manual mode (`DP 2 = manual`) erases the head's schedule**: returning to schedule requires
   rewriting the schedule, then publishing `at_home`.
 - **R5 — `at_home`, `leaving_home`, `holiday` via DP 2 are cloud labels only**: they do not change
@@ -41,16 +43,25 @@ from real-hardware trials (Nov–Dec 2026). Full historical traces are archived 
   timestamp — **never** infer measurement freshness from it; `online` is authoritative.
 - **Rooms**: `m.life.my.group.device.group.list`, `m.life.my.group.device.relation.list`,
   `m.life.my.group.device.sort.list` (app room of each device/sensor), `m.life.group.room.map.get`.
-  Room writes target `group_id` (`res_type: 2`) via `s.m.dev.group.dp.publish`.
-- **Schedules**: `tuya.m.custom.wkf.week.timer.list` (read), `tuya.m.custom.wkf.week.timer.save`
-  (write).
-- **Holidays**: `tuya.m.solution.wkf.vacation.detail`, `plan.leave`, `cancel`.
+  Room writes go through `s.m.dev.group.dp.publish` (`{dps, groupId}`, `groupId` = the room's
+  `group_id`).
+- **Schedules**: `tuya.m.custom.wkf.week.timer.list` (read); to write one day,
+  `tuya.m.custom.wkf.week.timer.delete` then `tuya.m.custom.wkf.week.timer.create` (v1.0, `loops` =
+  single-day mask, Sunday first; an empty day is `delete` only). Room: `resId` = `group_id`,
+  `resType: 2`; isolated head: `resType: 1`, `gwId` = its `meshId`.
+- **Holidays** (`tuya.m.solution.wkf.vacation.*`): `detail` (read: holiday in progress or planned,
+  see `isRunning`); `plan.leave` and `cancel` validated on real hardware (`cancel` is for a planned
+  holiday and clears the whole **home**, not one room); `plan.athome` and `leave.now` (end a running
+  holiday) **not validated**.
 - **Message center (read-only)**: `smartlife.m.msg.list` v2.0 (30-day retention, never call
-  `read.*` or `remove`). `time` is local/epoch; `dateTime` is UTC.
+  `read.*` or `remove`). `time` is epoch seconds (UTC); `dateTime` is the same instant as wall
+  time in UTC, not the account's local time (use `time`).
 - **Firmware tracking (read-only)**: `m.thing.firmware.upgrade.info.get` and
   `smartlife.m.device.sub.list` (3 reads per gateway; never triggers updates).
-- **Unbind**: `smartlife.m.device.reset` v3.0 (`resetFactory=false` preserves `devId`; `true`
-  factory-resets).
+- **Unbind (destructive)**: `smartlife.m.device.reset` v3.0 removes the head from its gateway and the
+  account. `resetFactory=false` keeps its identity (same `devId` once re-added to the same gateway);
+  `true` = factory reset, **irreversible**: new `devId`, name and identity lost. In both cases
+  re-pairing is not possible through path 1a and needs someone on site.
 
 ## 4. Install Material & Session Coexistence
 

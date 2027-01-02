@@ -2,7 +2,7 @@
 
 **Status:** built in three repositories (`pydanfoss-cloud`, the `danfoss2mqtt` add-on, this integration),
 gate closed by default, **not written on real hardware through the bridge yet**. The supervised trial plan is
-[`validation/2026-11-28-cloud-bridge-sensor-room.md`](validation/2026-11-28-cloud-bridge-sensor-room.md).
+[`validation/2026-11-28-cloud-bridge-sensor-room.md`](https://github.com/aghulas/ha-danfoss-ally/blob/main/docs/archive/validation/2026-11-28-cloud-bridge-sensor-room.md).
 
 Goal: from the integration's side panel, do what the Danfoss Ally app does when you set a room sensor's room
 (`014G2480`, served by the `danfoss2mqtt` cloud bridge). The first target is a sensor that is in **no room**
@@ -11,7 +11,7 @@ Goal: from the integration's side panel, do what the Danfoss Ally app does when 
 ⚠ **This is a write that changes heating.** In Danfoss Ally a sensor in a room is meant to become the reference
 measurement of that room's heads: their external room temperature (`ext_measured_rs`) stops being -8000 and
 they regulate on the sensor. That is the effect we want, and the reason the write is gated like the other
-heating writes ([`first-write-procedure.md`](first-write-procedure.md)).
+heating writes ([`first-write-procedure.md`](https://github.com/aghulas/ha-danfoss-ally/blob/main/docs/guides/first-write.md)).
 
 ## 1. The route (captured, 2026-11-28)
 
@@ -60,7 +60,7 @@ heads through the MCP per-device route gave `ext_measured_rs` = 1570 (the sensor
 settled:
 
 1. **Set by the gateway or the cloud on association.** On a Danfoss head, "radiator covered" (Zigbee attribute
-   `0x4016`, [`interface-contract.md`](interface-contract.md)) tells the head to regulate on the external room
+   `0x4016`, [`interface-contract.md`](https://github.com/aghulas/ha-danfoss-ally/blob/main/docs/archive/interface-contract.md)) tells the head to regulate on the external room
    sensor value instead of its own. Putting a sensor in the room would then switch it on for each head, with
    no separate app request. If so, the bridge's `relation.save` alone gives both, and `relation.delete` should
    clear both.

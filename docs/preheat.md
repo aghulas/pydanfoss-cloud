@@ -117,8 +117,8 @@ Heads whose `0x0025` bit 1 differed from the cloud's DP 1 on the evening of 2026
 ## To prove on real hardware first
 
 - **A1 — the pair holds overnight.** Concluded on real hardware (2026-11-24/25, record:
-  [`docs/validation/2026-11-preheat-trial-a1.md`](validation/2026-11-preheat-trial-a1.md)). Both the
-  control head (`C-0 Sanitaires Filles`) and the aligned head (`C-0 Sanitaire Garçons`) held
+  [`docs/validation/2026-11-preheat-trial-a1.md`](https://github.com/aghulas/ha-danfoss-ally/blob/main/docs/archive/validation/2026-11-preheat-trial-a1.md)). Both the
+  control head (`Head A`) and the aligned head (`Head B`) held
   `pre_chauffage: false` (attribute `0x0025` bit 1 = 0) through the 03:53 nocturnal sync window.
   Major discovery: writing the tunnel causes the gateway to autonomously push an upstream Tuya
   `{"1": false}` report to the cloud (captured at 19:57:26 on `smart/mb/in/<gw>`), keeping the

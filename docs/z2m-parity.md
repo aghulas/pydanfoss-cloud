@@ -32,7 +32,7 @@ calendars are handled by `danfoss-room-coordinator`:
 | **Stage 1** | Virtual rooms, state aggregation, drift reporting, heat demand (read-only) | Always active |
 | **Stage 2** | Setpoint fan-out with per-head verification & retry | `armed_rooms` (empty by default) |
 | **Stage 3** | Event-driven `014G2480` → `external_measured_room_sensor` feed | `feed_external_sensor` |
-| **Stage 4** | Weekly schedule fan-out, R3 comfort/setback rewrite, mode switching | `mode_change_keeps_schedule` |
-| **Stage 5** | Room-wide settings fan-out (`room/set-settings`) & hourly drift reconciliation (max 3 tries) | `reconcile_drift` |
+| **Stage 4** | Weekly schedule fan-out, R3 comfort/setback rewrite, mode switching | `armed_rooms` (keep `mode_change_keeps_schedule` off: it is not a gate, it skips the 7-day rewrite on return to schedule) |
+| **Stage 5** | Room-wide settings fan-out (`room/set-settings`) & hourly drift reconciliation (max 3 tries) | `armed_rooms` for `room/set-settings`; plus `reconcile_drift` for the reconciliation |
 | **Stage 6** | Multi-head `load_room_mean` balancing | `feed_load_mean` |
 | **Stage 7** | Holiday calendar automation, timed holds, cross-room `window_open_external` | `enable_holidays`, `enable_holds`, `propagate_window_open` |

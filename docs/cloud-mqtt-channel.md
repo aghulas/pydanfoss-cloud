@@ -35,10 +35,13 @@ plaintext     = {"data": {"cid": "<node-id>", "ctype": 0, "dps": {...}}, "protoc
 - Pushed values override the lagged HTTP device list for **15 minutes**, after which polling
   reconciles any discrepancy.
 
-### Guarded DP Writes on Isolated Heads (`head_settings_writes`)
+### Guarded DP Writes on Isolated Heads
 
 Isolated heads ignore HTTP `settings.change`. Cloud MQTT writes the DP directly and confirms via
-the gateway's echo on `smart/mb/in/<gateway-id>` (or cloud re-read):
+the gateway's echo on `smart/mb/in/<gateway-id>` (or cloud re-read). The table lists what the
+library allows (`writes.MQTT_WRITE_DPS`). `danfoss2mqtt` with `head_settings_writes` exposes only DPs
+`30`, `116`, `18` and `27` (`120` is sent with `27` when the lower bound rises above the pause
+setpoint); it refuses a setpoint `/set` on an isolated head.
 
 | DP | Setting | Status |
 |---|---|---|
@@ -46,12 +49,13 @@ the gateway's echo on `smart/mb/in/<gateway-id>` (or cloud re-read):
 | `116` | Open-window detection | Proven (2026-11-19) |
 | `18`, `27` | Upper / lower setpoint bounds | Proven (2026-11-19) |
 | `120` | Pause setpoint | Proven (2026-11-19) |
-| `118` (+ `16`), `119` | Comfort & setback setpoints | Proven (2026-11-19/20) |
+| `118` (+ `16`), `119` | Comfort & setback setpoints | Proven (2026-11-19/20) **only on a head following its schedule**. DP `16` sets the current setpoint at once (back to the schedule's value within 5 min), so callers must refuse `118` + `16` unless the mode is `at_home` or `leaving_home`; `mqtt_write_value` does not check the mode |
 | `133`, `101`, `1` | Orientation, viewing direction, preheat | Closed candidates (trial only) |
 
 ## 4. Safety & Backoff
 
 - Reconnection backs off exponentially (`5 s` → `5 min`) and rebuilds credentials from the current
   HTTP session.
-- Five consecutive broker refusals stop the link until reload.
+- Five consecutive broker refusals stop the link. `danfoss2mqtt` then builds a new one after 15 min,
+  doubling up to 1 h; other users of `CloudMqttLink` must create a new link themselves (reload).
 - No credentials, `clientId`, or device identifiers are logged.

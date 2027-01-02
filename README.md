@@ -66,18 +66,21 @@ danfoss-room-coordinator --source-prefix zigbee2mqtt --base-topic danfoss-rooms 
 
 ### Write stages 2–7 (closed by default)
 
-No head receives `/set` unless its `room_id` is in `armed_rooms` (or armed at runtime when enabled)
-and the corresponding stage flag is turned on:
+No head receives `/set` unless its `room_id` is in `armed_rooms` (or armed at runtime when enabled).
+**Arming a room is enough to open the request-driven writes** (`room/set-setpoint`,
+`room/set-schedule`, `room/set-mode`, `room/set-comfort-setback`, `room/restore-schedule`,
+`room/set-settings`); for an unarmed room they are refused with `status: "closed"`. The automatic
+loops and `room/hold` additionally need their own flag:
 
 | Flag / Env | Stage & Purpose | Reference |
 |---|---|---|
 | `--feed-external-sensor` / `DANFOSS_FEED_EXTERNAL_SENSOR` | Stage 3: `014G2480` → `external_measured_room_sensor` feed | — |
-| `--mode-change-keeps-schedule` / `DANFOSS_MODE_CHANGE_KEEPS_SCHEDULE` | Stage 4: skip 7-day rewrite on `setpoint` → `schedule` | — |
+| `--mode-change-keeps-schedule` / `DANFOSS_MODE_CHANGE_KEEPS_SCHEDULE` | Stage 4: skip the 7-day rewrite on `setpoint` → `schedule`. Leave off until a supervised trial on your heads confirms that `programming_operation_mode=setpoint` keeps their schedule; off = all 7 days are rewritten | — |
 | `--reconcile-drift` / `DANFOSS_RECONCILE_DRIFT` | Stage 5: hourly drift reconciliation (max 3 tries) | — |
 | `--feed-load-mean` / `DANFOSS_FEED_LOAD_MEAN` | Stage 6: multi-head `load_room_mean` balancing | — |
 | `--enable-holidays` / `DANFOSS_ENABLE_HOLIDAYS` | Stage 7: holiday calendar edge automation | [`docs/holiday-transitions.md`](docs/holiday-transitions.md) |
 | `--enable-holds` / `DANFOSS_ENABLE_HOLDS` | Timed room setpoint holds (`room/hold`, max 12 h) | [`docs/room-hold.md`](docs/room-hold.md) |
-| `--propagate-window-open` / `DANFOSS_PROPAGATE_WINDOW_OPEN` | Stage 7: cross-room `window_open_external` | — |
+| `--propagate-window-open` / `DANFOSS_PROPAGATE_WINDOW_OPEN` | Stage 7: cross-room `window_open_external` (30 min safety cap). Not tried on a real head yet; a head with `radiator_covered` true may ignore it and keep heating (listed in `window_blind_heads` of `bridge/rooms`) | — |
 | `--detect-schedule-loss` / `--verify-schedule-writes` / `--schedule-day-writes` | Schedule loss watch (read-only), write verification, per-day Z2M 2.14.4+ writes | [`docs/schedule-watch.md`](docs/schedule-watch.md) |
 
 ```bash
